@@ -1,0 +1,130 @@
+{
+  "999420000020049": [
+    {
+      "rnti": "0x4601",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796995978800,
+      "end": null,
+      "stmsi": "40c00006b7"
+    },
+    {
+      "rnti": "0x4608",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796996099043,
+      "end": null,
+      "stmsi": "40c0000015"
+    }
+  ],
+  "999420000020052": [
+    {
+      "rnti": "0x4602",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796995982363,
+      "end": null,
+      "stmsi": "40c00003d3"
+    },
+    {
+      "rnti": "0x4603",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796995982863,
+      "end": null,
+      "stmsi": "40c000013a"
+    }
+  ],
+  "999420000020053": [
+    {
+      "rnti": "0x4604",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796996004508,
+      "end": null,
+      "stmsi": "40c000004a"
+    },
+    {
+      "rnti": "0x4605",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796996008288,
+      "end": null,
+      "stmsi": "40c00005b9"
+    },
+    {
+      "rnti": "0x4611",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796996226683,
+      "end": null,
+      "stmsi": "40c00000a3"
+    },
+    {
+      "rnti": "0x4613",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796996227164,
+      "end": null,
+      "stmsi": "40c00000a3"
+    },
+    {
+      "rnti": "0x4636",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796996243269,
+      "end": null,
+      "stmsi": "40c0000383"
+    },
+    {
+      "rnti": "0x4645",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796996279628,
+      "end": null,
+      "stmsi": "40c0000383"
+    },
+    {
+      "rnti": "0x4662",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796996349409,
+      "end": null,
+      "stmsi": "40c0000383"
+    },
+    {
+      "rnti": "0x4663",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796996420254,
+      "end": null,
+      "stmsi": "40c0000383"
+    },
+    {
+      "rnti": "0x4665",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796996421054,
+      "end": null,
+      "stmsi": "40c0000383"
+    },
+    {
+      "rnti": "0x4666",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796996594778,
+      "end": null,
+      "stmsi": "40c0000383"
+    }
+  ],
+  "999420000020051": [
+    {
+      "rnti": "0x4607",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1796996051289,
+      "end": null,
+      "stmsi": "40c00005e0"
+    }
+  ]
+}
