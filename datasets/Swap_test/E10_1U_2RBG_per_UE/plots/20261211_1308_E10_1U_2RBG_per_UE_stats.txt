@@ -1,5 +1,0 @@
-dataset: /home/tud/OCUDU/datasets/Swap_test/E10_1U_2RBG_per_UE/20261211_1308_E10_1U_2RBG_per_UE.jsonl
-
-user 999420000020052: 8393 samples, 1 segment(s)
-  best-RBG fraction: RBG0=17.6%, RBG1=12.9%, RBG2=10.2%, RBG3=21.6%, RBG4=20.5%, RBG5=4.7%, RBG6=5.8%, RBG7=6.8%
-  total switches: 1865   zoom: 2.46-2.80 min
