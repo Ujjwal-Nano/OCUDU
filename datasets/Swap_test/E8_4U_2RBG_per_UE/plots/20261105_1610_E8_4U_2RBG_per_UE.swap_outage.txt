@@ -1,0 +1,28 @@
+weakest-user outage — 20261105_1610_E8_4U_2RBG_per_UE.swap.jsonl
+users=4 RUs=8 rus_per_user=2 (from cli)
+baselines from: /home/tud/OCUDU/datasets/Swap_test/E8_4U_2RBG_per_UE/20261105_1610_E8_4U_2RBG_per_UE.swap.jsonl
+best fixed (by mean): user->RUs [[1, 4], [6, 7], [0, 5], [2, 3]]
+criterion check: best fixed vs the random fixed draws (higher = better)
+  mean power (lin, dB)   best-fixed= -26.029   random avg= -26.998   best random= -26.324   draws beating best-fixed=0/10
+  mean of dB             best-fixed= -27.820   random avg= -28.189   best random= -27.893   draws beating best-fixed=0/10
+  1% outage              best-fixed= -32.632   random avg= -32.675   best random= -32.593   draws beating best-fixed=2/10
+  0.1% outage            best-fixed= -33.274   random avg= -33.300   best random= -33.236   draws beating best-fixed=3/10
+
+best fixed found by: exhaustive over all 2520 allocations
+random fixed: avg of 10 (seed 0)
+    [[2, 4], [3, 6], [0, 5], [1, 7]]
+    [[2, 6], [4, 7], [1, 5], [0, 3]]
+    [[2, 3], [1, 7], [0, 6], [4, 5]]
+    [[4, 5], [0, 3], [2, 7], [1, 6]]
+    [[1, 2], [3, 6], [0, 5], [4, 7]]
+    [[4, 7], [5, 6], [0, 1], [2, 3]]
+    [[0, 1], [2, 4], [3, 5], [6, 7]]
+    [[5, 7], [3, 6], [1, 2], [0, 4]]
+    [[6, 7], [2, 4], [1, 3], [0, 5]]
+    [[2, 6], [0, 5], [1, 3], [4, 7]]
+
+Pout=1.0%: best-fixed=-32.63 dB  random=-32.68 dB
+    eps=1.0: -31.80 dB   gain vs best-fixed=+0.83 dB
+Pout=0.1%: best-fixed=-33.27 dB  random=-33.31 dB
+    eps=1.0: -32.37 dB   gain vs best-fixed=+0.90 dB
+mean floor: best-fixed=-27.82  eps=1.0:-26.43
