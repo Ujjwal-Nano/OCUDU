@@ -2,19 +2,36 @@
 # csi_run_swap.sh — SWAP-TEST pipeline: capture -> correlate -> convert ->
 #                   per-user CSI + swapping analyses -> git.
 # Same format as csi_run.sh, trimmed to the swap study:
-#   KEEP : plot_csi (CSI power per user), compare_algorithms (outage: 2 plots),
-#          plot_timing (decision cost: 2 plots).
-#   DROP : plot_outage, plot_outage_epsilon, swap_decision_quality, metrics_suite,
-#          swap_analysis, plot_weakest, plot_rbg_power, the swap.jsonl CSI plot.
+#   PLOTS: plot_csi (CSI power per user), coherence_metrics (Tc/Bc per user),
+#          plot_rbg_power (RBG power distribution + cross-user correlation matrix),
+#          plot_outage (weakest-user outage: WRF swap vs best-fixed vs random),
+#          compare_algorithms (algorithm outage: 2 plots), plot_timing (decision cost: 2 plots).
+#   Everything lands in datasets/Swap_test/<name>/plots/.
 # Datasets land in datasets/Swap_test/<name> (not Static/Mobility).
 #   csi_run_swap.sh start                 # clear logs BEFORE launching the gNB
 #   csi_run_swap.sh mark                  # after gNB up + all phones attached: reset data logs
 #   csi_run_swap.sh save <name> [--amf-host user@host] ["note"]
+#
+# gNB METRICS TABLE (Fix A, for BLER/outage): the per-UE table is the gNB's
+# stdout metrics, so launch the gNB wrapped so it is timestamped + tee'd to
+# $GNB_TABLE (default ~/gnb_ab.log), and set metrics.periodicity.du_report_period
+# in the yaml to your swap period (e.g. 20 ms):
+#   sudo script -q -c "./build/apps/gnb/gnb -c configs/gnb_srs_test.yaml" /dev/null \
+#        | ts '%.s' | tee ~/gnb_ab.log      # press 't' if autostart_stdout_metrics is off
+# 'mark' then remembers the table position and 'save' slices the mark->save
+# window into $D/$BASE.gnb_table.log, next to $BASE.swap.jsonl (same stem).
+#
+# per-TB PUSCH CRC (Fix B): the gNB writes $CRC (/tmp/pusch_crc.jsonl) itself
+# from the scheduler, no wrapper needed. 'mark' truncates it and 'save' copies
+# it to $D/$BASE.pusch_crc.jsonl (joins to the swap log by slot).
 set -e
 RB=/tmp/srs_rb.jsonl            # per-RB producer log (~50/s)
 SW=/tmp/swap_metrics.jsonl      # per-RU scheduler log (traffic-gated)
 GL=/tmp/gnb_srs_test.log        # gNB detail log (SRS/PHY/events, from yaml log sink)
 RM=/tmp/rnti_map.jsonl          # gNB rnti->5G-S-TMSI map (Option B: RRC-setup tap)
+GNB_TABLE=${GNB_TABLE:-/home/tud/gnb_ab.log}   # gNB metrics TABLE, tee'd via script|ts|tee (Fix A)
+CRC=/tmp/pusch_crc.jsonl        # per-TB PUSCH CRC log (Fix B, written by the gNB)
+TBLPOS=/tmp/csi_table_start.txt                # table line-count remembered at 'mark'
 STARTFILE=/tmp/csi_capture_start.txt
 REPO=/home/tud/OCUDU
 GNB_YAML="$REPO/configs/gnb_srs_test.yaml"
@@ -38,13 +55,16 @@ case "$1" in
 
   mark)
     # Run AFTER the gNB is up and ALL phones have attached. Truncate in place
-    # (the gNB holds the fds). Only the DATA logs (per-RB + swap) are reset;
+    # (the gNB holds the fds). Only the DATA logs (per-RB + swap + crc) are reset;
     # rnti_map + gNB log are kept for the IMSI correlation.
-    for f in "$RB" "$SW"; do
+    for f in "$RB" "$SW" "$CRC"; do
       [ -e "$f" ] && sudo truncate -s 0 "$f"
     done
     date +"%Y-%m-%d %H:%M:%S" > "$STARTFILE"
-    echo "marked: data logs (per-RB + swap) reset at all-attached point."
+    # gNB metrics TABLE is append-only (the gNB holds the tee fd), so we can't
+    # truncate it — remember its current length and slice from here at 'save'.
+    [ -s "$GNB_TABLE" ] && wc -l < "$GNB_TABLE" > "$TBLPOS" || echo 0 > "$TBLPOS"
+    echo "marked: data logs (per-RB + swap + crc) reset at all-attached point."
     echo "        rnti_map + gnb log kept for correlation. record the experiment now."
     ;;
 
@@ -163,20 +183,51 @@ else: print('WARNING: no IMSI users after filter; keeping original sessions', fi
             ${SPEED:+--speed "$SPEED"} \
             ${SESSIONS:+--sessions "$SESSIONS"} || true
 
+    # ---- (1c) RBG power distribution + cross-user correlation matrix (from the per-RB capture) ----
+    #   ${BASE}_power.png  per-user RBG power box plot + best-RBG fraction
+    #   ${BASE}_xcorr.png  user x user mean RBG correlation matrix (needs >=2 resolved users)
+    #   + ${BASE}_summary.txt
+    python3 "$REPO/tools/plot_rbg_power.py" "$D/$BASE.rb.jsonl.gz" \
+            --K "$RBS_PER_RU" --label "$BASE" \
+            --outdir "$P" -o "$BASE" \
+            ${SESSIONS:+--sessions "$SESSIONS"} || true
+
     # copy the swap log — input to every swapping analysis below
     if [ -s "$SW" ]; then
       sudo cp "$SW" "$D/$BASE.swap.jsonl"; sudo chown "$USER" "$D/$BASE.swap.jsonl"
     fi
 
+    # per-TB PUSCH CRC log (Fix B) — written by the gNB itself; joins to swap by slot
+    if [ -s "$CRC" ]; then
+      sudo cp "$CRC" "$D/$BASE.pusch_crc.jsonl"; sudo chown "$USER" "$D/$BASE.pusch_crc.jsonl"
+      echo ">> saved pusch CRC : $D/$BASE.pusch_crc.jsonl ($(wc -l < "$D/$BASE.pusch_crc.jsonl") TBs)"
+    fi
+
+    # gNB metrics TABLE slice (mark -> now), same BASE naming as the swap log (Fix A).
+    # Join to $BASE.swap.jsonl by time (both epoch); RNTI is hex here, decimal in swap.
+    if [ -s "$GNB_TABLE" ]; then
+      TBL_START=$(( $(cat "$TBLPOS" 2>/dev/null || echo 0) + 1 ))
+      sed -n "${TBL_START},\$p" "$GNB_TABLE" > "$D/$BASE.gnb_table.log"
+      echo ">> saved gNB table: $D/$BASE.gnb_table.log ($(wc -l < "$D/$BASE.gnb_table.log") lines)"
+    else
+      echo "WARNING: \$GNB_TABLE ($GNB_TABLE) empty/missing — launch the gNB wrapped with" >&2
+      echo "         script|ts|tee ~/gnb_ab.log (and press 't') so the table is captured." >&2
+    fi
+
     # ---- (2-3) swapping analyses (swap.jsonl only; auto-read policy/rus_per_user/epsilon) ----
     if [ -s "$D/$BASE.swap.jsonl" ]; then
+      # (1d) weakest-user OUTAGE curve: x = outage probability, y = power (dB);
+      #      3 curves: swap (policy from log, e.g. WRF), no swap (best fixed), no swap (random)
+      #       ${BASE}_outage.png (+ .txt)
+      python3 "$REPO/tools/plot_outage.py" "$D/$BASE.swap.jsonl" \
+              --outdir "$P" -o "${BASE}_outage.png" --min-users "${NUM_USERS:-3}" --label "$BASE" || true
       # (2) OUTAGE comparison — TWO plots (compare_algorithms.py auto-reads
       #     rus_per_user/epsilon from the log):
       #       ${BASE}_algocmp.png            eps sweep: WRF/GGM eps 1,2,4 + WUF eps4 + optimal + no-swap
       #       ${BASE}_algocmp.all_algos.png  WRF/WUF/GGM eps4 + Max-min/Pref/Bulk + optimal + no-swap
       #     (also writes .pdf, .txt, .jsonl)
       python3 "$REPO/tools/compare_algorithms.py" "$D/$BASE.swap.jsonl" \
-              -o "$P/${BASE}_algocmp" --min-users "${NUM_USERS:-3}" --label "$BASE" || true
+              -o "$P/${BASE}_algocmp" --min-users "${NUM_USERS:-3}" --label "$BASE" --no-zoom || true
       # (3) TIMING (decision cost, gNB *_us fields) — TWO plots, colours matched to (2):
       #       ${BASE}_timing.png             eps sweep: WRF/GGM eps 1,2,4 + WUF eps4 + optimal
       #       ${BASE}_timing.all_algos.png   WRF/WUF/GGM eps4 + Pref/Bulk/Max-min + optimal
@@ -194,6 +245,8 @@ else: print('WARNING: no IMSI users after filter; keeping original sessions', fi
                     "$D/$BASE.jsonl" \
                     "$D/$BASE.gnb_srs_test.log.gz" \
                     "$D/$BASE.swap.jsonl" \
+                    "$D/$BASE.gnb_table.log" \
+                    "$D/$BASE.pusch_crc.jsonl" \
                     "$P/${BASE}_algocmp.jsonl" 2>/dev/null || true
     git commit -m "swap dataset: $BASE — $NOTE"
     git pull --rebase --autostash && git push && echo "PUSH OK" || { echo "PUSH FAILED — commit is local only"; exit 1; }

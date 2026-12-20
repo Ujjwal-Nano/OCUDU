@@ -1,112 +1,137 @@
 #!/usr/bin/env python3
-"""plot_outage.py — weakest-user OUTAGE curve from the swap log (power only).
+"""plot_outage.py — weakest-user OUTAGE curves from swap logs (power only).
 
-Reads swap_metrics.jsonl. Plots the weakest-user power distribution as an
-OUTAGE curve (the paper's metric, eq 13):
-
-    outage prob Pout = P( weakest-user power < Gamma_th )
-
-so reading the curve at a given outage probability gives the outage threshold
-Gamma_th at that reliability level. Curves:
-
-    no swap (best fixed)        : every user frozen on the single best static
-                                  assignment (brute-forced -> strongest static
-                                  baseline).
-    no swap (worst fixed)       : frozen on the single WORST static assignment
-                                  (brute-forced -> weakest static baseline).
-    no swap (random per slot)   : channel-blind allocator that picks a random
-                                  assignment each slot; its floor distribution
-                                  is exactly the pool of all assignments over
-                                  all slots (ensemble, no Monte-Carlo noise).
-    swap (max-min)              : weakest-user floor the scheduler achieved.
-    optimal (per-slot max-min)  : oracle best assignment every slot.
-
-The swap curve sits at higher power for every outage probability; the gain is
-largest in the tail (low Pout) -- exactly where URLLC reliability is set. The
-best/worst fixed and random curves bracket what any static or blind scheme can
-do, so the swap gain can be read against all three.
-
-Power only: 10*log10 of the measured CSI. No rate/throughput modelling.
+Curves (no enumeration, runs in seconds):
+    WRF eps=...   : one curve per swap log (eps read from each log)
+    no swap (best fixed)   : one static assignment chosen up front
+                             (Hungarian on mean CSI + local-search refinement)
+    no swap (random fixed) : one random static assignment (seeded)
+Baselines are computed from the FIRST log (or --baseline-log).
+Arrows at 1 % and 0.1 % outage mark the gain of the best swap curve over
+best-fixed.
 
 Usage:
-  python3 plot_outage.py swap.jsonl -o outage.png [--min-users 3]
+  python3 plot_outage.py eps1.swap.jsonl eps2.swap.jsonl eps4.swap.jsonl
+        [--rus-per-user 4] [--xmin 5e-4] [--xmax 0.1] [--seed 0]
+        [--baseline-log FILE] [-o NAME.png] [--outdir DIR]
 """
 
-import argparse, json, sys, itertools
+import argparse, json, os, re, sys, math
 import numpy as np
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from scipy.optimize import linear_sum_assignment
 
 EPS = 1e-12
+# marker style per epsilon, matching the algorithm-comparison plot
+WRF_MARK = {1: "o", 2: "X", 4: "s"}
+WRF_PHASE = {1: 0.15, 2: 0.50, 4: 0.85}
 
 
-def assignments(U, R, rpu):
-    """All ways to give each of U users a distinct set of `rpu` RUs out of R.
-    For rpu==1 this is exactly the old permutations(range(R), U)."""
-    seen, out = set(), []
-    for combo in itertools.permutations(range(R), U * rpu):
-        grp = tuple(tuple(sorted(combo[i * rpu : (i + 1) * rpu])) for i in range(U))
-        if grp in seen:
-            continue
-        seen.add(grp)
-        out.append([list(g) for g in grp])
-    return out
-
-
-def floor_series(asg, csis, U):
-    """Per-slot weakest-user floor (served = sum of CSI over a user's RUs)."""
-    return np.array([min(sum(c[u][r] for r in asg[u]) for u in range(U)) for c in csis])
-
-
-def floor_series_C(C, asg, U):
-    """Weakest-user floor over all slots for ONE assignment -> (n_slots,)."""
-    served = np.stack([C[:, u, asg[u]].sum(axis=1) for u in range(U)], axis=1)
+def floor_series(C, asg):
+    served = np.stack([C[:, u, asg[u]].sum(axis=1) for u in range(len(asg))], axis=1)
     return served.min(axis=1)
 
 
-def stream_baselines(C, asgs, U, rnd_cap=2_000_000):
-    """Memory-safe single pass over every fixed assignment.
-
-    The old all_floors() built the full (n_assignments, n_slots) float64 matrix
-    (2520 x 54485 ~ 1.1 GB at U=4 / R=8, then .ravel() copied it again for the
-    random pool -> ~3 GB peak -> the kernel OOM-killed it: 'Killed'). This keeps
-    only the per-slot running optimum, the per-assignment mean floor, and a
-    bounded sub-sample for the channel-blind 'random' curve, so peak memory is
-    O(n_slots) instead of O(n_assignments x n_slots).
-
-    Returns (means, opt, rnd):
-      means (n_assignments,) mean weakest-user floor of each fixed assignment
-      opt   (n_slots,)       per-slot max over assignments (max-min oracle)
-      rnd   (<=rnd_cap,)     pooled floors, systematically sub-sampled, for the
-                             random-per-slot CDF (statistically identical pool)
-    """
-    n_slots = C.shape[0]
-    opt = np.full(n_slots, -np.inf)
-    means = np.empty(len(asgs))
-    stride = max(1, (len(asgs) * n_slots) // max(1, rnd_cap))
-    rnd_parts = []
-    for i, asg in enumerate(asgs):
-        fl = floor_series_C(C, asg, U)
-        means[i] = fl.mean()
-        np.maximum(opt, fl, out=opt)
-        # .copy() is essential: a strided slice is a VIEW that pins the whole
-        # fl array alive, so without it all 2520 fl's stay in memory (~1.1 GB,
-        # re-creating the very OOM this rewrite removes).
-        rnd_parts.append(fl[::stride].copy())
-    rnd = np.concatenate(rnd_parts) if rnd_parts else np.empty(0)
-    return means, opt, rnd
+def make_score(spec):
+    """Selection criterion for 'best fixed' (higher is better), on weakest-user dB.
+    'mean-db' (default) | 'mean' (linear) | 'p<q>' = q-th percentile, e.g. p1, p0.1"""
+    if spec == "mean":
+        return lambda fl: fl.mean()
+    if spec == "mean-db":
+        return lambda fl: (10 * np.log10(np.maximum(fl, EPS))).mean()
+    if spec.startswith("p"):
+        q = float(spec[1:])
+        return lambda fl: np.percentile(10 * np.log10(np.maximum(fl, EPS)), q)
+    sys.exit("--best-by must be mean-db, mean or p<percent> (e.g. p1, p0.1)")
 
 
-def load(path, min_users):
-    """Return (slots, meta). meta carries the gNB-side policy ('wrf'/'wuf') and
-    rus_per_user as logged by the scheduler, so the plot can label the swap
-    curve by the yaml policy and brute-force the baselines at the SAME RU
-    granularity the gNB actually used (prevents swap appearing to beat the
-    oracle when R>=2 is plotted with the wrong rus_per_user)."""
-    slots = []
+def best_fixed(C, U, rpu, score_fn, restarts, rng):
+    """Best static assignment without full enumeration (63M partitions at 16 RUs).
+    Local search (RU swaps between users / with unused RUs) on score_fn(floor),
+    from a Hungarian start on mean CSI plus `restarts` random starts; best kept."""
+    R = C.shape[2]
+    score = lambda a: score_fn(floor_series(C, a))
+
+    def local_search(asg):
+        best = score(asg)
+        improved = True
+        while improved:
+            improved = False
+            unused = sorted(set(range(R)) - {r for g in asg for r in g})
+            moves = []
+            for u in range(U):
+                for i in range(rpu):
+                    for v in range(u + 1, U):
+                        for j in range(rpu):
+                            moves.append(("swap", u, i, v, j))
+                    for r in unused:
+                        moves.append(("repl", u, i, r, None))
+            for kind, u, i, x, j in moves:
+                a = [list(g) for g in asg]
+                if kind == "swap":
+                    a[u][i], a[x][j] = a[x][j], a[u][i]
+                else:
+                    a[u][i] = x
+                sc = score(a)
+                if sc > best + 1e-12:
+                    asg, best, improved = a, sc, True
+                    break
+        return asg, best
+
+    mean = C.mean(axis=0)
+    rows, cols = linear_sum_assignment(-np.repeat(mean, rpu, axis=0))
+    start = [[] for _ in range(U)]
+    for r, c in zip(rows, cols):
+        start[r // rpu].append(int(c))
+    cands = [start] + [random_fixed(U, R, rpu, rng) for _ in range(restarts)]
+    return max((local_search(c) for c in cands), key=lambda t: t[1])[0]
+
+
+def n_assignments(U, R, rpu):
+    """Number of distinct allocations: C(R,rpu)*C(R-rpu,rpu)*..."""
+    n, left = 1, R
+    for _ in range(U):
+        n *= math.comb(left, rpu)
+        left -= rpu
+    return n
+
+
+def all_assignments(U, R, rpu):
+    """Every way to give each of U users a disjoint set of rpu RUs out of R."""
+    import itertools
+
+    def rec(u, left):
+        if u == U:
+            yield []
+            return
+        for combo in itertools.combinations(left, rpu):
+            rest = [r for r in left if r not in combo]
+            for tail in rec(u + 1, rest):
+                yield [list(combo)] + tail
+
+    yield from rec(0, list(range(R)))
+
+
+def random_fixed(U, R, rpu, rng):
+    pick = rng.permutation(R)[: U * rpu]
+    return [sorted(int(x) for x in pick[u * rpu:(u + 1) * rpu]) for u in range(U)]
+
+
+def load(path, min_users, stale_n=0, tmin=None, tmax=None, guard_s=0.0):
+    """Read a swap log.
+    min_users=None -> use the max #active users seen.
+    tmin/tmax      -> keep only records in [tmin, tmax] minutes since the first record.
+    guard_s>0      -> drop guard_s seconds after any change of the connected-RNTI
+                      set (reconnection / attach / detach transient).
+    stale_n>0      -> drop slots where a user's CSI vector is frozen for more than
+                      stale_n consecutive records."""
+    recs, events = [], []
     meta = {"policy": None, "rus_per_user": None, "epsilon": None}
+    last, maxrun = {}, {}
+    t0, prev, guard_until = None, None, -1
     for ln in open(path):
         ln = ln.strip()
         if not ln:
@@ -123,180 +148,274 @@ def load(path, min_users):
             ev = d.get("epsilon", d.get("eps"))
             if ev is not None:
                 meta["epsilon"] = float(ev)
-        real = [
-            u
-            for u in d.get("users", [])
-            if u.get("rnti", 0) != 0 and max(u.get("csi", [0])) > 1e-7
-        ]
-        if len(real) >= min_users:
-            slots.append(real)
-    return slots, meta
+        t = d.get("t")
+        if t is not None and t0 is None:
+            t0 = t
+        minute = (t - t0) / 60000.0 if t is not None else None
+        cur = frozenset(u["rnti"] for u in d.get("users", []) if u.get("rnti", 0) != 0)
+        if prev is not None and cur != prev and t is not None:
+            events.append((minute, sorted(prev), sorted(cur)))
+            guard_until = t + guard_s * 1000.0
+        prev = cur
+        real = [u for u in d.get("users", [])
+                if u.get("rnti", 0) != 0 and max(u.get("csi", [0])) > 1e-7]
+        stale = False
+        for u in real:
+            key = tuple(u["csi"])
+            k0, run = last.get(u["rnti"], (None, 0))
+            run = run + 1 if key == k0 else 1
+            last[u["rnti"]] = (key, run)
+            maxrun[u["rnti"]] = max(maxrun.get(u["rnti"], 0), run)
+            if stale_n and run > stale_n:
+                stale = True
+        ok = True
+        if minute is not None:
+            if tmin is not None and minute < tmin: ok = False
+            if tmax is not None and minute > tmax: ok = False
+            if t < guard_until: ok = False
+        recs.append((real, stale, ok))
+    inwin = [r for r in recs if r[2]]
+    counts = {}
+    for real, _, _ in inwin:
+        counts[len(real)] = counts.get(len(real), 0) + 1
+    mu = min_users if min_users is not None else max(counts, default=0)
+    slots = [r for r, st, _ in inwin if len(r) >= mu and not st]
+    n_stale = sum(1 for r, st, _ in inwin if len(r) >= mu and st)
+    print(f"[{os.path.basename(path)}] records={len(recs)} "
+          f"({len(recs)-len(inwin)} outside window/guard)  active-user histogram "
+          f"{dict(sorted(counts.items()))}  using >= {mu} users")
+    print(f"    kept {len(slots)} slots ({n_stale} stale dropped)  "
+          f"longest identical-CSI run per rnti: {maxrun}")
+    print(f"    RNTI-set changes (min since start): {len(events)}  "
+          + ", ".join(f"{m:.2f}" for m, _, _ in events[:20]) + (" ..." if len(events) > 20 else ""))
+    if not slots:
+        sys.exit("no usable >= %d-user slots in %s" % (mu, path))
+    U = min(len(s) for s in slots)
+    ach = np.array([min(u["served"] for u in s[:U]) for s in slots])
+    C = np.asarray([[np.asarray(u["csi"], float) for u in s[:U]] for s in slots])
+    return dict(U=U, ach=ach, C=C, meta=meta, path=path)
+
+
+def outage(x):
+    xs = np.sort(x)
+    return np.arange(1, len(xs) + 1) / len(xs), xs
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("swaplog")
-    ap.add_argument("-o", "--out", default="outage.png")
-    ap.add_argument("--min-users", type=int, default=3)
-    ap.add_argument(
-        "--rus-per-user",
-        type=int,
-        default=None,
-        help="RUs owned per user; default: read from log, else 1 "
-        "(R>=2 brute-forces group assignments)",
-    )
-    ap.add_argument(
-        "--epsilon",
-        type=float,
-        default=None,
-        help="swap ε (number of worst RUs reconsidered each period) shown in "
-        "the swap legend; default: read from log if present, else omitted",
-    )
+    ap.add_argument("swaplogs", nargs="+")
+    ap.add_argument("-o", "--out", default=None)
+    ap.add_argument("--outdir", default=None)
+    ap.add_argument("--baseline-log", default=None,
+                    help="log used for best/random fixed (default: first log)")
+    ap.add_argument("--min-users", type=int, default=None,
+                    help="min active users per slot (default: max seen in the log)")
+    ap.add_argument("--tmin", type=float, default=None,
+                    help="start of analysis window, minutes since first record")
+    ap.add_argument("--tmax", type=float, default=None,
+                    help="end of analysis window, minutes since first record")
+    ap.add_argument("--reconnect-guard", type=float, default=0.0, metavar="SEC",
+                    help="drop SEC seconds after every change of connected RNTIs")
+    ap.add_argument("--drop-stale", type=int, default=0, metavar="N",
+                    help="drop slots where a user CSI is frozen for > N consecutive records")
+    ap.add_argument("--rus-per-user", type=int, default=None)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--best-by", default="mean",
+                    help="criterion to pick best fixed: mean (default; highest mean "
+                         "weakest-user power), mean-db, "
+                         "or p<percent> e.g. p1 / p0.1 (low-tail percentile)")
+    ap.add_argument("--restarts", type=int, default=10,
+                    help="random restarts of the best-fixed local search")
+    ap.add_argument("--brute-force", action="store_true",
+                    help="force exhaustive search of best fixed")
+    ap.add_argument("--brute-limit", type=int, default=5000,
+                    help="enumerate all allocations automatically if there are <= N")
+    ap.add_argument("--exact-random-max", type=int, default=500,
+                    help="if exhaustive and #allocations <= N, random fixed = average "
+                         "over ALL allocations (exact)")
+    ap.add_argument("--best-fixed-max-rpu", type=int, default=4,
+                    help="plot best fixed only if rus_per_user <= N (default 4)")
+    ap.add_argument("--hide-random", action="store_true",
+                    help="do not plot the random-fixed baseline")
+    ap.add_argument("--n-random", type=int, default=100,
+                    help="number of random fixed assignments pooled (default 10)")
+    ap.add_argument("--xmin", type=float, default=5e-4)
+    ap.add_argument("--xmax", type=float, default=0.1)
     ap.add_argument("--label", default=None)
     a = ap.parse_args()
 
-    slots, meta = load(a.swaplog, a.min_users)
-    if not slots:
-        sys.exit("no usable >= %d-user slots in %s" % (a.min_users, a.swaplog))
-    U = min(len(s) for s in slots)
+    first = a.swaplogs[0]
+    outdir = a.outdir or os.path.join(os.path.dirname(os.path.abspath(first)), "plots")
+    os.makedirs(outdir, exist_ok=True)
+    stem = re.sub(r"\.jsonl(\.gz)?$", "", os.path.basename(first))
+    if a.out:
+        a.out = a.out if os.path.dirname(a.out) else os.path.join(outdir, a.out)
+    else:
+        a.out = os.path.join(outdir, f"{stem}_outage.png")
 
-    # per-slot achieved floor (swap) and the per-user csi matrix
-    ach, csis = [], []
-    for us in slots:
-        us = us[:U]
-        ach.append(min(u["served"] for u in us))
-        csis.append([np.asarray(u["csi"], float) for u in us])
-    ach = np.array(ach)
+    runs = [load(p, a.min_users, a.drop_stale, a.tmin, a.tmax, a.reconnect_guard) for p in a.swaplogs]
+    runs.sort(key=lambda r: (r["meta"]["epsilon"] is None, r["meta"]["epsilon"] or 0))
+    base = load(a.baseline_log, a.min_users, a.drop_stale, a.tmin, a.tmax, a.reconnect_guard) if a.baseline_log else \
+        next(r for r in runs if r["path"] == first)
 
-    # brute force all ways to give each user rpu distinct RUs -> floor per slot
-    R = len(csis[0][0])
-    # RU granularity: explicit CLI flag wins; otherwise take what the gNB logged
-    # (so the baselines are brute-forced at the same granularity the scheduler
-    # actually used); fall back to 1 for old captures without the field.
+    U, C = base["U"], base["C"]
+    R = C.shape[2]
+    m = base["meta"]
     if a.rus_per_user is not None:
         rpu, rpu_src = a.rus_per_user, "cli"
-    elif meta["rus_per_user"]:
-        rpu, rpu_src = meta["rus_per_user"], "log"
+    elif m["rus_per_user"]:
+        rpu, rpu_src = m["rus_per_user"], "log"
     else:
         rpu, rpu_src = 1, "default"
     if U * rpu > R:
         sys.exit("need U*rus_per_user=%d <= R=%d RUs" % (U * rpu, R))
-    # swap ε (worst RUs reconsidered per period) for the legend:
-    # CLI wins, else log, else none
-    eps = a.epsilon if a.epsilon is not None else meta["epsilon"]
-    asgs = assignments(U, R, rpu)
-    C = np.asarray(csis, float)  # (n_slots, U, R)
-    # memory-safe streaming pass (see stream_baselines): no full
-    # (n_assignments x n_slots) matrix, so U=4/R=8 no longer OOMs.
-    means, opt, rnd = stream_baselines(C, asgs, U)
-    best_i = int(means.argmax())
-    worst_i = int(means.argmin())
-    best_asg = asgs[best_i]
-    worst_asg = asgs[worst_i]
-    fix = floor_series_C(C, best_asg, U)    # no swap, best fixed
-    wfix = floor_series_C(C, worst_asg, U)  # no swap, worst fixed
-    # opt: per-slot max-min optimum (oracle), from the streaming pass.
-    # rnd: no swap, random allocation per slot -> pool of every assignment over
-    # every slot, systematically sub-sampled so the CDF is unchanged but the
-    # 2520x54485 ravel (~1.1 GB) that caused the OOM is gone.
 
-    sw_db = 10 * np.log10(np.maximum(ach, EPS))
-    fx_db = 10 * np.log10(np.maximum(fix, EPS))
-    wf_db = 10 * np.log10(np.maximum(wfix, EPS))
-    rn_db = 10 * np.log10(np.maximum(rnd, EPS))
-    op_db = 10 * np.log10(np.maximum(opt, EPS))
+    db = lambda x: 10 * np.log10(np.maximum(x, EPS))
+    score_fn = make_score(a.best_by)
+    n_asg = n_assignments(U, R, rpu)
+    rng = np.random.default_rng(a.seed)
+    # best fixed is only shown when it can be brute-forced (small rus_per_user)
+    has_best = rpu <= a.best_fixed_max_rpu
+    best_asg, method = None, "not computed (rus_per_user > %d)" % a.best_fixed_max_rpu
+    exact_pool = False
+    if has_best:
+        exhaustive = a.brute_force or n_asg <= a.brute_limit
+        if exhaustive:
+            asgs = list(all_assignments(U, R, rpu))
+            scores = [score_fn(floor_series(C, g)) for g in asgs]
+            best_asg = asgs[int(np.argmax(scores))]
+            method = f"exhaustive over all {n_asg} allocations"
+            exact_pool = n_asg <= a.exact_random_max
+        else:
+            best_asg = best_fixed(C, U, rpu, score_fn, a.restarts,
+                                  np.random.default_rng(a.seed + 1))
+            method = f"local search ({n_asg:,} allocations, not enumerated)"
+    if exact_pool:
+        rand_asgs, rand_label = asgs, f"avg over all {n_asg}"
+    else:
+        rand_asgs = [random_fixed(U, R, rpu, rng) for _ in range(a.n_random)]
+        rand_label = f"avg of {a.n_random}"
+    print(f"best fixed: {method}")
+    rn_fls = [floor_series(C, g) for g in rand_asgs]
+    rn_db = np.concatenate([db(fl) for fl in rn_fls])
+    if has_best:
+        fx_fl = floor_series(C, best_asg)
+        fx_db = db(fx_fl)
+        ref_db, ref_name = fx_db, "best-fixed"
+    else:
+        fx_fl = fx_db = None
+        ref_db, ref_name = (rn_db, "random-fixed") if (not a.hide_random) else (None, None)
 
-    # OUTAGE curve: Pout(x) = fraction of slots with floor < x  (== empirical CDF)
-    def outage(x):
-        xs = np.sort(x)
-        p = np.arange(1, len(xs) + 1) / len(xs)
-        return xs, p
+    check = []
+    if has_best:
+        def metrics(fl):
+            d = db(fl)
+            return (10 * np.log10(fl.mean()), d.mean(), np.percentile(d, 1),
+                    np.percentile(d, 0.1))
+        names = ["mean power (lin, dB)", "mean of dB", "1% outage", "0.1% outage"]
+        mb, mr = metrics(fx_fl), np.array([metrics(fl) for fl in rn_fls])
+        check = ["criterion check: best fixed vs the random fixed draws (higher = better)"]
+        for k, nm in enumerate(names):
+            check.append(f"  {nm:22s} best-fixed={mb[k]:8.3f}   random avg={mr[:, k].mean():8.3f}"
+                         f"   best random={mr[:, k].max():8.3f}   draws beating best-fixed="
+                         f"{int((mr[:, k] > mb[k]).sum())}/{len(rn_fls)}")
+        print("\n".join(check))
 
-    xf, pf = outage(fx_db)
-    xw, pw = outage(wf_db)
-    xr, pr = outage(rn_db)
-    xs, ps = outage(sw_db)
-    xo, po = outage(op_db)
+    plt.rcParams.update({"font.family": "serif", "mathtext.fontset": "stix",
+                         "xtick.direction": "in", "ytick.direction": "in",
+                         "xtick.top": True, "ytick.right": True})
+    xmin = max(1.0 / min(len(r["ach"]) for r in runs), a.xmin)
+    xmax = a.xmax
 
-    fig, ax = plt.subplots(figsize=(9.5, 6))
-    ax.semilogy(
-        xf, pf, color="tab:red", lw=2.4, label="no swap  (best fixed)"
-    )
-    ax.semilogy(
-        xr, pr, color="tab:purple", lw=2.0, ls="-.",
-        label="no swap  (randomly allocated per slot)",
-    )
-    ax.semilogy(
-        xw, pw, color="tab:brown", lw=2.0, ls=":", label="no swap  (worst fixed)"
-    )
-    # swap curve labelled by the gNB policy (from the log); falls back to the
-    # generic objective name for captures that predate policy logging.
-    pol = meta["policy"]
-    base = pol.upper() if pol else "max-min"
-    swap_label = (
-        f"swap  ({base}, $\\epsilon$={eps:g})" if eps is not None
-        else f"swap  ({base})"
-    )
-    ax.semilogy(xs, ps, color="tab:blue", lw=2.4, label=swap_label)
-    ax.semilogy(
-        xo, po, color="tab:green", lw=2.0, ls="--", label="optimal  (per-slot max-min)"
-    )
-    ax.set_xlabel("weakest-user power  $\\Gamma_{th}$  (dB)", fontsize=14)
-    ax.set_ylabel(
-        "outage probability  $P(\\,\\Gamma_{min} < \\Gamma_{th}\\,)$", fontsize=14
-    )
-    ax.set_title(
-        f"Weakest-user outage  —  {rpu} RBG/user", fontsize=12.5
-    )
+    def marks(n, phase, k=7):
+        lo, hi = max(1.0, xmin * n), max(2.0, xmax * n)
+        pos = lo * (hi / lo) ** ((np.arange(k) + phase) / k)
+        return sorted(set(np.clip(pos.astype(int) - 1, 0, n - 1)))
+
+    fig, ax = plt.subplots(figsize=(9.5, 5.4))
+    curves = []
+    swap_db = []
+    for r in runs:
+        e = r["meta"]["epsilon"]
+        pol = (r["meta"]["policy"] or "WRF").upper()
+        sdb = db(r["ach"])
+        swap_db.append((e, pol, sdb))
+        p, x = outage(sdb)
+        ek = int(round(e)) if e is not None else None
+        lab = f"{pol}  $\\epsilon$={e:g}" if e is not None else f"{pol}"
+        ax.semilogx(p, x, color="tab:blue", lw=2.2, marker=WRF_MARK.get(ek, "o"),
+                    mfc="none", ms=8, mew=1.8,
+                    markevery=marks(len(sdb), WRF_PHASE.get(ek, 0.3)), label=lab)
+        curves.append((p, x))
+    if has_best:
+        p, x = outage(fx_db)
+        ax.semilogx(p, x, color="red", lw=2.2,
+                    label="no swap  (best fixed)" if a.best_by == "mean"
+                    else f"no swap  (best fixed, by {a.best_by})")
+        curves.append((p, x))
+    if (not a.hide_random):
+        p, x = outage(rn_db)
+        ax.semilogx(p, x, color="tab:purple", lw=2.0, ls="-.",
+                    label="no swap  (random fixed)")
+        curves.append((p, x))
+
+    ax.set_xlim(xmin, xmax)
+    vis = np.concatenate([x[(p >= xmin) & (p <= xmax)] for p, x in curves])
+    pad = 0.06 * (vis.max() - vis.min())
+    ax.set_ylim(vis.min() - pad, vis.max() + pad)
+
+    # gain arrows: reference no-swap curve -> highest swap curve at 1 % and 0.1 % outage
+    gains = []
+    for pout in ((0.01, 0.001) if ref_db is not None else ()):
+        gf = np.percentile(ref_db, pout * 100)
+        per = [(e, np.percentile(s, pout * 100)) for e, _, s in swap_db]
+        e_best, gs = max(per, key=lambda t: t[1])
+        gains.append((pout, gf, per, gs - gf))
+        if xmin <= pout <= xmax:
+            ax.annotate("", xy=(pout, gs), xytext=(pout, gf),
+                        arrowprops=dict(arrowstyle="<|-|>", color="k", lw=1.6,
+                                        shrinkA=0, shrinkB=0))
+            ax.text(pout * 1.12, (gs + gf) / 2, f"{gs - gf:+.2f} dB",
+                    fontsize=11, va="center", ha="left",
+                    bbox=dict(fc="white", ec="none", alpha=0.85, pad=1.5))
+
+    ax.set_xlabel("outage probability  $P(\\Gamma_{min} < \\Gamma_{th})$", fontsize=14)
+    ax.set_ylabel("weakest-user power threshold  $\\Gamma_{th}$  (dB)", fontsize=14)
+    ax.set_title(f"Weakest-user outage: {U} Users, {rpu} RBG/user", fontsize=12.5)
     ax.grid(alpha=0.3, which="both")
     ax.legend(fontsize=11, loc="lower right")
-    ax.set_ylim(max(1.0 / len(sw_db), 5e-4), 1.0)
-
-    # gain of swap over the best-fixed baseline at a few outage probabilities
-    lines = []
-    for pout in [0.01, 0.05, 0.10]:
-        gf = np.percentile(fx_db, pout * 100)
-        gs = np.percentile(sw_db, pout * 100)
-        lines.append((pout, gf, gs, gs - gf))
-
     fig.tight_layout()
     fig.savefig(a.out, dpi=140)
     plt.close(fig)
 
     txt = a.out.rsplit(".", 1)[0] + ".txt"
     with open(txt, "w") as f:
-        lbl = a.label or a.swaplog.split("/")[-1]
-        f.write(
-            f"weakest-user outage — {lbl}\nslots={len(slots)} users={U} RUs={R} "
-            f"rus_per_user={rpu} (from {rpu_src})   policy={pol or 'n/a'}\n"
-        )
-        f.write(f"best  fixed assignment (brute-forced): user->RUs {best_asg}\n")
-        f.write(f"worst fixed assignment (brute-forced): user->RUs {worst_asg}\n\n")
-        f.write("outage threshold Gamma_th (dB) at each outage probability:\n")
-        for pout, gf, gs, g in lines:
-            gw = np.percentile(wf_db, pout * 100)
-            gr = np.percentile(rn_db, pout * 100)
-            go = np.percentile(op_db, pout * 100)
-            f.write(
-                f"  Pout={pout:>5.0%}:  worst-fixed={gw:7.2f}   random={gr:7.2f}   "
-                f"best-fixed={gf:7.2f}   swap={gs:7.2f}   optimal={go:7.2f}   "
-                f"gain(swap vs best-fixed)={g:+.2f} dB   (swap->opt gap={go-gs:.2f} dB)\n"
-            )
-        f.write(
-            f"  mean floor:  worst-fixed={wf_db.mean():.2f}   random={rn_db.mean():.2f}   "
-            f"best-fixed={fx_db.mean():.2f}   swap={sw_db.mean():.2f}   "
-            f"optimal={op_db.mean():.2f}   gain(swap vs best-fixed)="
-            f"{sw_db.mean()-fx_db.mean():+.2f} dB   "
-            f"(swap->opt gap={op_db.mean()-sw_db.mean():.2f} dB)\n"
-        )
-    for pout, gf, gs, g in lines:
-        print(f"Pout={pout:.0%}: best-fixed={gf:.2f} swap={gs:.2f} gain={g:+.2f} dB")
-    print(
-        f"mean: worst-fixed={wf_db.mean():.2f} random={rn_db.mean():.2f} "
-        f"best-fixed={fx_db.mean():.2f} swap={sw_db.mean():.2f} "
-        f"gain={sw_db.mean()-fx_db.mean():+.2f} dB"
-    )
-    print(f"policy={pol or 'n/a'}  rus_per_user={rpu} (from {rpu_src})")
+        f.write(f"weakest-user outage — {a.label or os.path.basename(first)}\n"
+                f"users={U} RUs={R} rus_per_user={rpu} (from {rpu_src})\n"
+                f"baselines from: {base['path']}\n")
+        if has_best:
+            f.write(f"best fixed (by {a.best_by}): user->RUs {best_asg}\n"
+                    + "\n".join(check) + "\n\n"
+                    f"best fixed found by: {method}\n")
+        else:
+            f.write(f"best fixed: not plotted (rus_per_user={rpu} > "
+                    f"{a.best_fixed_max_rpu}; cannot be brute-forced). "
+                    + ("Gains are vs random fixed.\n\n" if (not a.hide_random)
+                       else "No gain arrows (no reference curve).\n\n"))
+        f.write(f"random fixed: {rand_label} (seed {a.seed})\n"
+                + ("".join(f"    {g}\n" for g in rand_asgs) if len(rand_asgs) <= 30 else "")
+                + "\n")
+        for pout, gf, per, g in gains:
+            f.write(f"Pout={pout:.1%}: {ref_name}={gf:.2f} dB  random="
+                    f"{np.percentile(rn_db, pout*100):.2f} dB\n")
+            for e, gs in per:
+                f.write(f"    eps={e}: {gs:.2f} dB   gain vs {ref_name}={gs-gf:+.2f} dB\n")
+        f.write("mean floor: "
+                + (f"{ref_name}={ref_db.mean():.2f}  " if ref_db is not None else "")
+                + "  ".join(f"eps={e}:{s.mean():.2f}" for e, _, s in swap_db) + "\n")
+    for pout, gf, per, g in gains:
+        print(f"Pout={pout:.1%}: {ref_name}={gf:.2f}  " +
+              "  ".join(f"eps={e}:{gs:.2f} ({gs-gf:+.2f})" for e, gs in per))
     print("wrote", a.out, "and", txt)
 
 

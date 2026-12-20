@@ -532,6 +532,75 @@ def draw_outage(
 
 
 # ---------------------------------------------------------------------------
+def replot(a):
+    """Redraw both outage plots from a saved <prefix>.jsonl (written by a normal
+    run) WITHOUT recomputing anything. Users/rus_per_user come from the sidecar
+    <prefix>.txt, or --users / --rus-per-user."""
+    import re
+
+    src = a.replot
+    prefix = src[:-6] if src.endswith(".jsonl") else src
+    rec = []
+    with open(src) as f:
+        for ln in f:
+            ln = ln.strip()
+            if ln:
+                rec.append(json.loads(ln))
+    if not rec:
+        sys.exit("empty file: " + src)
+    n = len(rec)
+    col = lambda k: np.array([r[k] for r in rec], float)
+
+    U, rpu = a.users, a.rus_per_user
+    try:
+        m = re.search(
+            r"slots=(\d+) users=(\d+) RUs=(\d+) rus_per_user=(\d+)",
+            open(prefix + ".txt").read(),
+        )
+        if m:
+            U = U or int(m.group(2))
+            rpu = rpu or int(m.group(4))
+    except OSError:
+        pass
+    if not U or not rpu:
+        sys.exit("need --users and --rus-per-user (no %s.txt found)" % prefix)
+
+    out = prefix if a.out == "algo_cmp" else a.out  # default: overwrite beside the jsonl
+    if os.path.dirname(out):
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+    opt_db, fixed_db = col("optimal"), col("best_fixed")
+    title_tail = f"{U} Users, {rpu} RBG/user"
+
+    plot1_eps = {
+        "WRF": parse_eps(a.wrf_eps),
+        "GGM": parse_eps(a.ggm_eps),
+        "WUF": parse_eps(a.wuf_eps),
+    }
+    curves1 = []
+    for pol in ("WRF", "GGM", "WUF"):
+        for e in plot1_eps[pol]:
+            k = f"{pol}_eps{e}"
+            if k in rec[0]:
+                curves1.append((swap_style(pol, e), col(k)))
+            else:
+                print("WARNING: %s not in %s, skipped" % (k, src))
+    draw_outage(curves1, opt_db, fixed_db, n, U, rpu, out + ".png",
+                f"Algorithm comparison: {title_tail}",
+                pmax=a.pmax, zoom=not a.no_zoom, zoom_frac=a.zoom_frac)
+
+    curves2 = [
+        (swap_style(p, PLOT2_EPS), col(f"{p}_eps{PLOT2_EPS}"))
+        for p in ("WRF", "WUF", "GGM")
+        if f"{p}_eps{PLOT2_EPS}" in rec[0]
+    ]
+    for name in ("Max-min", "Pref", "Bulk"):
+        curves2.append((NEW_STYLE[name], col(name.lower().replace("-", ""))))
+    draw_outage(curves2, opt_db, fixed_db, n, U, rpu, out + ".all_algos.png",
+                f"Algorithm comparison ($\\epsilon$={PLOT2_EPS}): {title_tail}",
+                pmax=a.pmax, zoom=not a.no_zoom, zoom_frac=a.zoom_frac)
+    print("replotted %d slots from %s -> %s.png, %s.all_algos.png" % (n, src, out, out))
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -583,7 +652,14 @@ def main():
         help="output prefix -> .png / .all_algos.png / .txt / .jsonl",
     )
     ap.add_argument("--label", default=None)
+    ap.add_argument("--replot", metavar="PREFIX.jsonl", default=None,
+                    help="redraw both plots from a saved .jsonl, no recompute "
+                         "(add --no-zoom to omit the inset)")
+    ap.add_argument("--users", type=int, default=None,
+                    help="with --replot: number of users (default: read from <prefix>.txt)")
     a = ap.parse_args()
+    if a.replot:
+        return replot(a)
 
     # ---- load ----
     meta = (
