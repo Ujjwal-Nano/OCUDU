@@ -1,0 +1,28 @@
+{
+  "999420000020052": [
+    {
+      "rnti": "0x4601",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797863737935,
+      "end": null,
+      "stmsi": "40c0000750"
+    },
+    {
+      "rnti": "0x4602",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797863834095,
+      "end": null,
+      "stmsi": "40c00007b0"
+    },
+    {
+      "rnti": "0x4603",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797863908226,
+      "end": null,
+      "stmsi": "40c00007b0"
+    }
+  ]
+}
