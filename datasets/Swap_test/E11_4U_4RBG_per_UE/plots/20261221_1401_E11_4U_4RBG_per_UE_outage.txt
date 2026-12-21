@@ -1,0 +1,18 @@
+weakest-user outage — 20261221_1401_E11_4U_4RBG_per_UE
+users=4 RUs=16 rus_per_user=4 (from log)
+baselines from: /home/tud/OCUDU/datasets/Swap_test/E11_4U_4RBG_per_UE/20261221_1401_E11_4U_4RBG_per_UE.swap.jsonl
+best fixed (by mean): user->RUs [[13, 8, 14, 15], [10, 4, 0, 7], [2, 3, 5, 6], [1, 11, 9, 12]]
+criterion check: best fixed vs the random fixed draws (higher = better)
+  mean power (lin, dB)   best-fixed= -26.999   random avg= -27.565   best random= -27.220   draws beating best-fixed=0/100
+  mean of dB             best-fixed= -27.924   random avg= -28.655   best random= -28.137   draws beating best-fixed=0/100
+  1% outage              best-fixed= -31.885   random avg= -32.130   best random= -31.687   draws beating best-fixed=14/100
+  0.1% outage            best-fixed= -32.541   random avg= -32.835   best random= -32.489   draws beating best-fixed=1/100
+
+best fixed found by: local search (63,063,000 allocations, not enumerated)
+random fixed: avg of 100 (seed 0)
+
+Pout=1.0%: best-fixed=-31.89 dB  random=-32.26 dB
+    eps=1.0: -31.21 dB   gain vs best-fixed=+0.67 dB
+Pout=0.1%: best-fixed=-32.54 dB  random=-32.89 dB
+    eps=1.0: -31.99 dB   gain vs best-fixed=+0.55 dB
+mean floor: best-fixed=-27.92  eps=1.0:-27.03
