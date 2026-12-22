@@ -1,8 +1,0 @@
-user         : 999420000020051
-file         : /home/tud/OCUDU/datasets/Swap_test/E11_4U_4RBG_per_UE/20261222_1736_E11_4U_4RBG_per_UE.rb.jsonl.gz
-samples      : 3797   duration 1.3 min   rate 50.0/s
-avg window   : 1000 ms (50 samples)
-re-attach guard: 10s x2 around 0 event(s)
-RBs sounded  : 104   RBG size K=8 → 13 RBGs
-Tc(0.5)      : 0.723 s
-Bc(0.5)      : 7.20 MHz   (RBG width K=8 = 2.88 MHz)
