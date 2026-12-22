@@ -1,0 +1,106 @@
+{
+  "999420000020053": [
+    {
+      "rnti": "0x4601",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797954835194,
+      "end": null,
+      "stmsi": "40c0000475"
+    },
+    {
+      "rnti": "0x4608",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797955254628,
+      "end": null,
+      "stmsi": "40c000048c"
+    },
+    {
+      "rnti": "0x4609",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797955606310,
+      "end": null,
+      "stmsi": "40c000048c"
+    }
+  ],
+  "999420000020052": [
+    {
+      "rnti": "0x4603",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797954835869,
+      "end": null,
+      "stmsi": "40c00002ab"
+    }
+  ],
+  "999420000020049": [
+    {
+      "rnti": "0x4604",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797954837239,
+      "end": null,
+      "stmsi": "40c000016d"
+    },
+    {
+      "rnti": "0x4607",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797955086764,
+      "end": null,
+      "stmsi": "40c0000282"
+    },
+    {
+      "rnti": "0x460b",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797956154676,
+      "end": null,
+      "stmsi": "40c0000282"
+    },
+    {
+      "rnti": "0x460c",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797956411485,
+      "end": null,
+      "stmsi": "40c0000282"
+    }
+  ],
+  "999420000020051": [
+    {
+      "rnti": "0x4606",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797954870473,
+      "end": null,
+      "stmsi": "40c0000737"
+    },
+    {
+      "rnti": "0x460a",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797956054731,
+      "end": null,
+      "stmsi": "40c0000711"
+    },
+    {
+      "rnti": "0x4639",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797956440386,
+      "end": null,
+      "stmsi": "40c0000711"
+    },
+    {
+      "rnti": "0x463a",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797956495005,
+      "end": null,
+      "stmsi": "40c0000711"
+    }
+  ]
+}
