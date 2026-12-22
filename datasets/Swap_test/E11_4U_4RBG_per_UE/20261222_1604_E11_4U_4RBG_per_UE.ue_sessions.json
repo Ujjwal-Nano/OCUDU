@@ -1,0 +1,74 @@
+{
+  "999420000020049": [
+    {
+      "rnti": "0x4601",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797947628132,
+      "end": null,
+      "stmsi": "40c000021a"
+    },
+    {
+      "rnti": "0x4691",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797947690246,
+      "end": null,
+      "stmsi": "40c000075e"
+    }
+  ],
+  "999420000020053": [
+    {
+      "rnti": "0x4602",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797947628254,
+      "end": null,
+      "stmsi": "40c0000775"
+    },
+    {
+      "rnti": "0x4693",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797947848721,
+      "end": null,
+      "stmsi": "40c0000122"
+    }
+  ],
+  "999420000020052": [
+    {
+      "rnti": "0x4603",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797947655695,
+      "end": null,
+      "stmsi": "40c0000324"
+    },
+    {
+      "rnti": "0x4604",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797947656355,
+      "end": null,
+      "stmsi": "40c0000050"
+    },
+    {
+      "rnti": "0x4606",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797947661599,
+      "end": null,
+      "stmsi": "40c0000050"
+    }
+  ],
+  "999420000020051": [
+    {
+      "rnti": "0x4692",
+      "ran_ue": null,
+      "amf_ue": null,
+      "start": 1797947702341,
+      "end": null,
+      "stmsi": "40c000059d"
+    }
+  ]
+}
