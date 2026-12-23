@@ -34,6 +34,11 @@ NUM_USERS=${NUM_USERS:-$(grep -oP 'num_users:\s*\K[0-9]+' "$GNB_YAML" 2>/dev/nul
 NUM_USERS=${NUM_USERS:-3}          # expected user count (for weakest-user min-users)
 RUS_PER_USER=${RUS_PER_USER:-$(grep -oP 'rus_per_user:\s*\K[0-9]+' "$GNB_YAML" 2>/dev/null | head -1)}
 RUS_PER_USER=${RUS_PER_USER:-1}    # RUs per user (R). Tools handle R>=1.
+# MCS + PRB count for the NEW currency / BLER tools. MCS isn't in the swap log, so
+# read it from the yaml (override with MCS=.. ./csi_run_swap.sh save ...).
+# If the saved footer later prints MCS=n/a, fix this grep pattern to your yaml.
+MCS=${MCS:-$(grep -oP '(fixed_dl_mcs|dl_mcs|mcs)\s*:\s*\K[0-9]+' "$GNB_YAML" 2>/dev/null | head -1)}
+N_PRB=${N_PRB:-104}                # sounded PRBs, for occupancy % in the new tools
 AMF_HOST=${AMF_HOST:-user@192.168.200.207}   # override per-call with --amf-host, or export AMF_HOST=
 
 case "$1" in
@@ -70,6 +75,7 @@ case "$1" in
     NOTE="${1:-no note}"
     EXPECT_RUS=$(( NUM_USERS * RUS_PER_USER ))
     echo "RU layout (from $GNB_YAML): rbs_per_ru=$RBS_PER_RU  num_users=$NUM_USERS  rus_per_user=$RUS_PER_USER  -> expect $EXPECT_RUS RU(s)"
+    echo "BLER/currency config: MCS=${MCS:-n/a}  N_PRB=$N_PRB"
     STAMP=$(date +%Y%m%d_%H%M); BASE="${STAMP}_$NAME"
     SUB="Swap_test"
     D="$REPO/datasets/$SUB/$NAME"; P="$D/plots"; mkdir -p "$P"
@@ -205,6 +211,27 @@ else: print('WARNING: no IMSI users after filter; keeping original sessions', fi
               -o "$P/${BASE}_algocmp" --min-users "${NUM_USERS:-3}" --label "$BASE" --no-zoom || true
       python3 "$REPO/tools/plot_timing.py" "$D/$BASE.swap.jsonl" \
               -o "$P/${BASE}_timing" --label "$BASE" || true
+
+      # ---- (4) NEW: CSI-currency + parsimonious margin-guard + decision-cadence ----
+      # Writes ${BASE}_currency.png/.pdf + a .txt sidecar carrying the full run
+      # config (MCS, occupancy, swap period, policy, epsilon) for cross-run compare.
+      python3 "$REPO/tools/swap_currency.py" "$D/$BASE.swap.jsonl" \
+              -o "$P/${BASE}_currency.png" \
+              --min-users "${NUM_USERS:-4}" --rus-per-user "$RUS_PER_USER" \
+              --rbs-per-ru "$RBS_PER_RU" --n-prb "$N_PRB" ${MCS:+--mcs "$MCS"} \
+              ${SPEED:+--speed "$SPEED"} --label "$BASE" --note "$NOTE" || true
+    fi
+
+    # ---- (5) NEW: measured DL BLER (dl_harq joined to swap by slot) ----
+    # per-user BLER, BLER-vs-served-power waterfall, and (single-policy) outage at
+    # fixed BLER / (rotation/A-B) measured weakest-user BLER per policy.
+    if [ -s "$D/$BASE.dl_harq.jsonl" ] && [ -s "$D/$BASE.swap.jsonl" ]; then
+      python3 "$REPO/tools/swap_bler.py" "$D/$BASE.dl_harq.jsonl" \
+              --swap "$D/$BASE.swap.jsonl" -o "$P/${BASE}_bler.png" \
+              --min-users "${NUM_USERS:-4}" --rus-per-user "$RUS_PER_USER" \
+              --rbs-per-ru "$RBS_PER_RU" --n-prb "$N_PRB" ${MCS:+--mcs "$MCS"} \
+              ${SESSIONS:+--sessions "$SESSIONS"} \
+              ${SPEED:+--speed "$SPEED"} --label "$BASE" --note "$NOTE" || true
     fi
 
     cd "$REPO"
