@@ -1,0 +1,1 @@
+Full 30 minutes capture, with swap periodic, all swap algo turn by turn, bler evaluation and mcs at 8, and data rate at 0.4

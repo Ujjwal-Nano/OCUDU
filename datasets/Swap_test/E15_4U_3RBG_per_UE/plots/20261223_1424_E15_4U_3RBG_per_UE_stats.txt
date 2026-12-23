@@ -1,0 +1,17 @@
+dataset: /home/tud/OCUDU/datasets/Swap_test/E15_4U_3RBG_per_UE/20261223_1424_E15_4U_3RBG_per_UE.jsonl
+
+user 999420000020049: 91109 samples, 1 segment(s)
+  best-RBG fraction: RBG0=12.6%, RBG1=6.3%, RBG2=6.3%, RBG3=7.3%, RBG4=6.1%, RBG5=6.1%, RBG6=7.6%, RBG7=6.2%, RBG8=6.9%, RBG9=7.8%, RBG10=6.7%, RBG11=6.4%, RBG12=13.8%
+  total switches: 50946   zoom: 26.59-26.92 min
+
+user 999420000020051: 91050 samples, 20 segment(s)
+  best-RBG fraction: RBG0=0.0%, RBG1=0.2%, RBG2=0.1%, RBG3=0.1%, RBG4=0.1%, RBG5=0.4%, RBG6=0.8%, RBG7=1.2%, RBG8=2.2%, RBG9=3.6%, RBG10=11.2%, RBG11=43.6%, RBG12=36.5%
+  total switches: 54584   zoom: 20.67-21.01 min
+
+user 999420000020052: 91108 samples, 1 segment(s)
+  best-RBG fraction: RBG0=17.4%, RBG1=2.2%, RBG2=3.8%, RBG3=7.4%, RBG4=7.9%, RBG5=7.1%, RBG6=14.0%, RBG7=7.9%, RBG8=3.7%, RBG9=7.1%, RBG10=6.5%, RBG11=5.5%, RBG12=9.5%
+  total switches: 44252   zoom: 4.41-4.74 min
+
+user 999420000020053: 91109 samples, 1 segment(s)
+  best-RBG fraction: RBG0=42.7%, RBG1=0.0%, RBG2=0.1%, RBG3=0.3%, RBG4=0.2%, RBG5=15.2%, RBG6=34.1%, RBG7=4.3%, RBG8=0.3%, RBG9=0.1%, RBG10=0.0%, RBG11=0.0%, RBG12=2.7%
+  total switches: 27461   zoom: 25.98-26.32 min

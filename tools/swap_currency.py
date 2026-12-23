@@ -65,7 +65,7 @@ except Exception:
 
 
 def load(path, min_users, rpu_arg):
-    T = []; C = []; ASG = []; CONN = []; SWEN = []
+    T = []; C = []; ASG = []; CONN = []; SWEN = []; POL = []
     U0 = None; R0 = None; rpu = rpu_arg; eps = None
     pols = {}
     for ln in open(path):
@@ -107,12 +107,15 @@ def load(path, min_users, rpu_arg):
         # per-KEPT-period swap_enabled, aligned 1:1 with T/C/ASG/CONN.
         # default True so non-A/B logs (no field) behave exactly as before.
         SWEN.append(bool(d.get("swap_enabled", True)))
+        # per-KEPT-period applied policy (None if absent), aligned 1:1 — lets a
+        # rotation run be split per policy downstream (--by-policy).
+        POL.append(None if p is None else str(p))
     if not C:
         sys.exit("swap_currency: no usable periods in %s" % path)
     if rpu in (None, 0): rpu = max(1, R0 // U0)
     swen_frac = (float(np.mean(SWEN)) if SWEN else None)
     meta = dict(U=U0, R=R0, rpu=int(rpu), epsilon=eps, n=len(C),
-                policies=pols, swap_on_frac=swen_frac)
+                policies=pols, swap_on_frac=swen_frac, POL=POL)
     return np.array(T), C, ASG, np.array(CONN), np.array(SWEN, bool), meta
 
 
@@ -129,7 +132,11 @@ def floor_rus(user_rus, C):
     return min(sum(C[u][r] for r in rus) for u, rus in enumerate(user_rus))
 
 
-def currency(T, C, ASG, CONN, SWEN, U, per):
+def currency(T, C, ASG, CONN, SWEN, U, per, POL=None, pol=None, trim=0):
+    """Per-swap CSI-currency over horizons H=1,2 periods.
+    If pol is given (with POL, the per-period policy list), count ONLY swaps
+    decided under that policy, and require the preceding `trim` periods to be the
+    same policy + swap-enabled (drops each phase's re-convergence transient)."""
     if not any((a >= 0).any() for a in ASG):
         return None
     out = {}
@@ -143,6 +150,14 @@ def currency(T, C, ASG, CONN, SWEN, U, per):
             # periods and the A/B boundary toggles (fixed<->swapped).
             if not (SWEN[i - 1] and SWEN[i]):
                 continue
+            # per-policy: swap at i must be decided under `pol`, and we must be at
+            # least `trim`+1 periods into an uninterrupted `pol` phase.
+            if pol is not None:
+                lo = i - 1 - trim
+                if lo < 0:
+                    continue
+                if not all(POL[j] == pol and SWEN[j] for j in range(lo, i + 1)):
+                    continue
             if not (0.5 * per < T[i] - T[i - 1] < 1.5 * per):
                 continue
             if abs((T[i + H] - T[i]) - H * per) > 0.5 * per:
@@ -242,15 +257,15 @@ def config_lines(cf):
     ]
 
 
-def write_sidecar(path, cf, per, cur, guard, cad):
+def write_sidecar(path, cf, per, cur, guard, cad, cur_by=None):
     L = ["swap_currency — %s" % (cf["label"] or os.path.basename(path))]
     if cf["note"]: L.append("note: %s" % cf["note"])
     L.append("")
     L.append("## config (for cross-run comparison)")
     L += ["  " + s for s in config_lines(cf)]
-    if len(cf["policy"].split(",")) > 1:
+    if len(cf["policy"].split(",")) > 1 and not cur_by:
         L.append("  WARNING: multiple policies in this log (rotation run) — "
-                 "section [1] mixes policies; run a single-policy capture for a clean currency number.")
+                 "section [1] mixes policies; re-run with --by-policy (or a single-policy capture).")
     L.append("")
     L.append("## [1] CSI-currency / margin-floor (logged allocations, swap-enabled periods only)")
     if cf["swap_on_frac"] is not None and cf["swap_on_frac"] < 0.99:
@@ -266,6 +281,30 @@ def write_sidecar(path, cf, per, cur, guard, cad):
                      % (H, H * per, r["n"], 100 * r["counter"],
                         100 * r["realized"], 100 * (1 - r["realized"])))
     L.append("")
+    if cur_by:
+        L.append("## [1b] CSI-currency BY POLICY  (aged-CSI ranking; per-phase, swap-enabled)")
+        L.append("  Horizon H=1 period = %.0f ms. 'realised' = fraction of each swap's"
+                 % per)
+        L.append("  predicted weakest-user gain still present one period later (higher=better).")
+        L.append("  %-8s %8s %10s %10s %10s" % ("policy", "swaps", "counter%", "realis%", "wasted%"))
+        rankable = []
+        for p in sorted(cur_by):
+            r = cur_by[p]
+            if r is None:
+                L.append("  %-8s   (no CSI-driven swaps)" % p)
+                continue
+            r1 = r[1]
+            L.append("  %-8s %8d %9.1f%% %9.0f%% %9.0f%%"
+                     % (p, r1["n"], 100 * r1["counter"],
+                        100 * r1["realized"], 100 * (1 - r1["realized"])))
+            rankable.append((r1["realized"], p, r1["n"]))
+        if rankable:
+            rankable.sort(reverse=True)
+            L.append("  ranking by realised gain (H=1, best first): "
+                     + ", ".join("%s %.0f%% (n=%d)" % (p, 100 * v, n) for v, p, n in rankable))
+            L.append("  NB: the policy that wins under REAL aged CSI need not be the one that")
+            L.append("  wins under instantaneous CSI (Zhang et al. assume instantaneous CSI).")
+        L.append("")
     L.append("## [2] Parsimonious margin-guard sweep (WRF replay; Gamma_min dB)")
     if guard is None:
         L.append("  (swap_policies.py not importable — skipped)")
@@ -299,12 +338,26 @@ def write_sidecar(path, cf, per, cur, guard, cad):
     return txt
 
 
-def make_figure(out, cf, per, cur, guard, cad):
+def make_figure(out, cf, per, cur, guard, cad, cur_by=None):
     with plt.rc_context(RC):
         fig, ax = plt.subplots(1, 3, figsize=(13.5, 4.6))
         a = ax[0]
-        if cur is None:
+        if cur_by:
+            pols = [p for p in sorted(cur_by) if cur_by[p] is not None]
+            xs = np.arange(len(pols)); w = 0.38
+            counter = [100 * cur_by[p][1]["counter"] for p in pols]
+            wasted = [100 * (1 - cur_by[p][1]["realized"]) for p in pols]
+            a.bar(xs - w / 2, counter, w, label="counterproductive", color="tab:red")
+            a.bar(xs + w / 2, wasted, w, label="gain wasted", color="tab:orange")
+            for x, c_, w_ in zip(xs, counter, wasted):
+                a.text(x - w / 2, c_ + 1, "%.0f" % c_, ha="center", fontsize=7)
+                a.text(x + w / 2, w_ + 1, "%.0f" % w_, ha="center", fontsize=7)
+            a.set_xticks(xs); a.set_xticklabels([p.upper() for p in pols])
+            a.set_ylabel("% of executed swaps (H=1)"); a.legend(); a.set_ylim(0, 100)
+            a.set_title("(1) CSI currency by policy")
+        elif cur is None:
             a.text(0.5, 0.5, "no allocation field\nin log", ha="center", va="center")
+            a.set_title("(1) CSI currency / margin floor")
         else:
             hs = [1, 2]; xs = np.arange(len(hs)); w = 0.38
             counter = [100 * cur[H]["counter"] for H in hs]
@@ -316,7 +369,7 @@ def make_figure(out, cf, per, cur, guard, cad):
                 a.text(x + w / 2, w_ + 1, "%.0f" % w_, ha="center", fontsize=7)
             a.set_xticks(xs); a.set_xticklabels(["%.0f ms" % (H * per) for H in hs])
             a.set_ylabel("% of executed swaps"); a.legend(); a.set_ylim(0, 100)
-        a.set_title("(1) CSI currency / margin floor")
+            a.set_title("(1) CSI currency / margin floor")
 
         a = ax[1]
         if guard is None:
@@ -371,6 +424,10 @@ def main():
     ap.add_argument("--speed", default=None)
     ap.add_argument("--tau-list", default="0.1,0.2,0.3,0.5,1.0")
     ap.add_argument("--cadence-list", default="1,2,4,8")
+    ap.add_argument("--by-policy", action="store_true",
+                    help="rotation run: split section [1] CSI-currency per applied policy")
+    ap.add_argument("--phase-trim", type=int, default=0,
+                    help="drop the first N periods after each policy change (re-convergence transient)")
     ap.add_argument("--label", default=None)
     ap.add_argument("--note", default=None)
     a = ap.parse_args()
@@ -382,6 +439,16 @@ def main():
     Ks = [int(x) for x in a.cadence_list.split(",") if x.strip()]
 
     cur = currency(T, C, ASG, CONN, SWEN, U, per)
+    cur_by = None
+    if a.by_policy:
+        POL = meta["POL"]
+        pols = sorted({p for p, s in zip(POL, SWEN)
+                       if s and p and str(p).lower() not in ("none", "off", "fixed")})
+        cur_by = {p: currency(T, C, ASG, CONN, SWEN, U, per,
+                              POL=POL, pol=p, trim=a.phase_trim) for p in pols}
+        if not cur_by:
+            print("swap_currency: --by-policy set but no swap-enabled policy phases found")
+            cur_by = None
     guard = guard_sweep(T, C, CONN, U, rpu, per, taus)
     cad = cadence_sweep(T, C, CONN, U, rpu, per, Ks)
 
@@ -390,9 +457,9 @@ def main():
         rbs_per_ru=a.rbs_per_ru, n_prb=a.n_prb, mobile=a.mobile, speed=a.speed))
 
     side = os.path.splitext(a.out)[0] + ".txt"
-    txt = write_sidecar(side, cf, per, cur, guard, cad)
+    txt = write_sidecar(side, cf, per, cur, guard, cad, cur_by=cur_by)
     sys.stdout.write(txt)
-    make_figure(a.out, cf, per, cur, guard, cad)
+    make_figure(a.out, cf, per, cur, guard, cad, cur_by=cur_by)
     print("wrote %s , %s and %s" % (a.out, os.path.splitext(a.out)[0] + ".pdf", side))
 
 

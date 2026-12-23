@@ -5,10 +5,19 @@ Curves (no enumeration, runs in seconds):
     WRF eps=...   : one curve per swap log (eps read from each log)
     no swap (best fixed)   : one static assignment chosen up front
                              (Hungarian on mean CSI + local-search refinement)
+    no swap (operational, measured) : the real swap-OFF periods of an A/B run
     no swap (random fixed) : one random static assignment (seeded)
 Baselines are computed from the FIRST log (or --baseline-log).
 Arrows at 1 % and 0.1 % outage mark the gain of the best swap curve over
 best-fixed.
+
+A/B RUNS (swap_ab_period > 0): the applied log alternates swap-ON / swap-OFF.
+This tool now uses the swap_enabled flag: the WRF/swap curve is built from
+swap-ON periods ONLY (the OFF periods are the fixed partition and would drag
+the swap curve's tail down ~1 dB, under-reporting the gain), the fixed
+baselines are evaluated on the swap-ON CSI, and the swap-OFF periods are shown
+as a MEASURED operational no-swap curve. Non-A/B logs (all swap_enabled=1) are
+unaffected.
 
 Usage:
   python3 plot_outage.py eps1.swap.jsonl eps2.swap.jsonl eps4.swap.jsonl
@@ -127,7 +136,9 @@ def load(path, min_users, stale_n=0, tmin=None, tmax=None, guard_s=0.0):
     guard_s>0      -> drop guard_s seconds after any change of the connected-RNTI
                       set (reconnection / attach / detach transient).
     stale_n>0      -> drop slots where a user's CSI vector is frozen for more than
-                      stale_n consecutive records."""
+                      stale_n consecutive records.
+    Also reads swap_enabled (default 1) per record so an A/B run can be split into
+    swap-on and swap-off periods downstream."""
     recs, events = [], []
     meta = {"policy": None, "rus_per_user": None, "epsilon": None}
     last, maxrun = {}, {}
@@ -173,18 +184,26 @@ def load(path, min_users, stale_n=0, tmin=None, tmax=None, guard_s=0.0):
             if tmin is not None and minute < tmin: ok = False
             if tmax is not None and minute > tmax: ok = False
             if t < guard_until: ok = False
-        recs.append((real, stale, ok))
+        se = int(d.get("swap_enabled", 1))  # 1 for non-A/B logs (field absent)
+        pl = d.get("policy")
+        pl = None if pl is None else str(pl)
+        recs.append((real, stale, ok, se, pl))
     inwin = [r for r in recs if r[2]]
     counts = {}
-    for real, _, _ in inwin:
+    for real, _, _, _, _ in inwin:
         counts[len(real)] = counts.get(len(real), 0) + 1
     mu = min_users if min_users is not None else max(counts, default=0)
-    slots = [r for r, st, _ in inwin if len(r) >= mu and not st]
-    n_stale = sum(1 for r, st, _ in inwin if len(r) >= mu and st)
+    kept = [(r, se, pl) for r, st, _, se, pl in inwin if len(r) >= mu and not st]
+    slots = [r for r, se, pl in kept]
+    swen = np.array([se for r, se, pl in kept], dtype=int)
+    pol = [pl for r, se, pl in kept]
+    n_stale = sum(1 for r, st, _, _, _ in inwin if len(r) >= mu and st)
+    n_on, n_off = int((swen == 1).sum()), int((swen == 0).sum())
     print(f"[{os.path.basename(path)}] records={len(recs)} "
           f"({len(recs)-len(inwin)} outside window/guard)  active-user histogram "
           f"{dict(sorted(counts.items()))}  using >= {mu} users")
     print(f"    kept {len(slots)} slots ({n_stale} stale dropped)  "
+          f"swap-on={n_on} swap-off={n_off}  "
           f"longest identical-CSI run per rnti: {maxrun}")
     print(f"    RNTI-set changes (min since start): {len(events)}  "
           + ", ".join(f"{m:.2f}" for m, _, _ in events[:20]) + (" ..." if len(events) > 20 else ""))
@@ -193,7 +212,7 @@ def load(path, min_users, stale_n=0, tmin=None, tmax=None, guard_s=0.0):
     U = min(len(s) for s in slots)
     ach = np.array([min(u["served"] for u in s[:U]) for s in slots])
     C = np.asarray([[np.asarray(u["csi"], float) for u in s[:U]] for s in slots])
-    return dict(U=U, ach=ach, C=C, meta=meta, path=path)
+    return dict(U=U, ach=ach, C=C, meta=meta, path=path, swen=swen, pol=pol)
 
 
 def outage(x):
@@ -237,6 +256,17 @@ def main():
                     help="plot best fixed only if rus_per_user <= N (default 4)")
     ap.add_argument("--hide-random", action="store_true",
                     help="do not plot the random-fixed baseline")
+    ap.add_argument("--hide-measured-off", action="store_true",
+                    help="do not plot the measured swap-OFF (operational) baseline")
+    ap.add_argument("--no-ab-split", action="store_true",
+                    help="ignore swap_enabled; use ALL periods for the swap curve "
+                         "(old behaviour — only correct for a non-A/B log)")
+    ap.add_argument("--by-policy", action="store_true",
+                    help="rotation run: one measured swap curve per applied policy "
+                         "(from the first/baseline log), instead of one per epsilon")
+    ap.add_argument("--phase-trim", type=int, default=0, metavar="N",
+                    help="with --by-policy: drop the first N periods after each policy "
+                         "change (re-convergence transient)")
     ap.add_argument("--n-random", type=int, default=100,
                     help="number of random fixed assignments pooled (default 10)")
     ap.add_argument("--xmin", type=float, default=5e-4)
@@ -258,7 +288,30 @@ def main():
     base = load(a.baseline_log, a.min_users, a.drop_stale, a.tmin, a.tmax, a.reconnect_guard) if a.baseline_log else \
         next(r for r in runs if r["path"] == first)
 
-    U, C = base["U"], base["C"]
+    # --- A/B split -----------------------------------------------------------
+    # The swap/WRF curve must use swap-ON periods only: in an A/B run the OFF
+    # periods carry the FIXED partition, and mixing them into the applied
+    # "swap" curve drags its tail down ~1 dB (under-reporting the gain). The
+    # fixed baselines are evaluated on the swap-ON CSI so the comparison is on
+    # the same periods, and the swap-OFF periods become a MEASURED operational
+    # no-swap curve. For a non-A/B log every period is swap-on -> no change.
+    def on_mask(r):
+        sw = r.get("swen")
+        if a.no_ab_split or sw is None:
+            return np.ones(len(r["ach"]), bool)
+        return sw == 1
+    for r in runs:
+        on = on_mask(r)
+        r["ach_on"], r["C_on"] = r["ach"][on], r["C"][on]
+        sw = r.get("swen")
+        r["ach_off"] = r["ach"][sw == 0] if (sw is not None and not a.no_ab_split) else r["ach"][:0]
+    base_on = on_mask(base)
+    base_ach_off = base["ach_off"] if "ach_off" in base else \
+        (base["ach"][base["swen"] == 0] if (base.get("swen") is not None and not a.no_ab_split) else base["ach"][:0])
+    has_measured_off = (len(base_ach_off) > 0) and (not a.hide_measured_off)
+
+    U = base["U"]
+    C = base["C"][base_on]          # fixed baselines on swap-ON CSI
     R = C.shape[2]
     m = base["meta"]
     if a.rus_per_user is not None:
@@ -324,7 +377,42 @@ def main():
     plt.rcParams.update({"font.family": "serif", "mathtext.fontset": "stix",
                          "xtick.direction": "in", "ytick.direction": "in",
                          "xtick.top": True, "ytick.right": True})
-    xmin = max(1.0 / min(len(r["ach"]) for r in runs), a.xmin)
+    # swap_db entries: (label, sdb, color, marker, phase) — one per curve.
+    swap_db = []
+    if a.by_policy:
+        # one MEASURED curve per applied policy, from the baseline rotation log.
+        # swap-enabled periods of each policy, past the per-phase transient.
+        polarr = np.array(base["pol"], dtype=object)
+        swen = base.get("swen")
+        swen = np.ones(len(polarr), int) if swen is None else swen
+        n = len(polarr)
+        runlen = np.full(n, -1)
+        for i in range(n):
+            if swen[i] == 1 and polarr[i] is not None:
+                runlen[i] = runlen[i - 1] + 1 if (i > 0 and swen[i - 1] == 1
+                                                  and polarr[i - 1] == polarr[i]) else 0
+        age_ok = runlen >= a.phase_trim
+        pols = sorted({p for p, s in zip(polarr, swen)
+                       if s == 1 and p is not None
+                       and str(p).lower() not in ("none", "off", "fixed")})
+        pcol = ["tab:blue", "tab:orange", "tab:brown", "tab:cyan", "tab:olive", "tab:pink"]
+        pmrk = ["o", "s", "^", "D", "v", "P"]
+        for k, p in enumerate(pols):
+            mask = (swen == 1) & age_ok & np.array([x == p for x in polarr])
+            if not mask.any():
+                continue
+            swap_db.append((p.upper(), db(base["ach"][mask]),
+                            pcol[k % len(pcol)], pmrk[k % len(pmrk)], (k + 0.5) / max(len(pols), 1)))
+    else:
+        for r in runs:
+            e = r["meta"]["epsilon"]
+            pol = (r["meta"]["policy"] or "WRF").upper()
+            ek = int(round(e)) if e is not None else None
+            lab = f"{pol}  $\\epsilon$={e:g}" if e is not None else f"{pol}"
+            swap_db.append((lab, db(r["ach_on"]), "tab:blue",
+                            WRF_MARK.get(ek, "o"), WRF_PHASE.get(ek, 0.3)))
+
+    xmin = max(1.0 / min(len(s) for _, s, *_ in swap_db), a.xmin)
     xmax = a.xmax
 
     def marks(n, phase, k=7):
@@ -334,24 +422,22 @@ def main():
 
     fig, ax = plt.subplots(figsize=(9.5, 5.4))
     curves = []
-    swap_db = []
-    for r in runs:
-        e = r["meta"]["epsilon"]
-        pol = (r["meta"]["policy"] or "WRF").upper()
-        sdb = db(r["ach"])
-        swap_db.append((e, pol, sdb))
+    for lab, sdb, color, marker, phase in swap_db:
         p, x = outage(sdb)
-        ek = int(round(e)) if e is not None else None
-        lab = f"{pol}  $\\epsilon$={e:g}" if e is not None else f"{pol}"
-        ax.semilogx(p, x, color="tab:blue", lw=2.2, marker=WRF_MARK.get(ek, "o"),
+        ax.semilogx(p, x, color=color, lw=2.2, marker=marker,
                     mfc="none", ms=8, mew=1.8,
-                    markevery=marks(len(sdb), WRF_PHASE.get(ek, 0.3)), label=lab)
+                    markevery=marks(len(sdb), phase), label=lab)
         curves.append((p, x))
     if has_best:
         p, x = outage(fx_db)
         ax.semilogx(p, x, color="red", lw=2.2,
                     label="no swap  (best fixed)" if a.best_by == "mean"
                     else f"no swap  (best fixed, by {a.best_by})")
+        curves.append((p, x))
+    if has_measured_off:
+        p, x = outage(db(base_ach_off))
+        ax.semilogx(p, x, color="tab:green", lw=2.0, ls="--",
+                    label="no swap  (operational, measured OTA)")
         curves.append((p, x))
     if (not a.hide_random):
         p, x = outage(rn_db)
@@ -368,7 +454,7 @@ def main():
     gains = []
     for pout in ((0.01, 0.001) if ref_db is not None else ()):
         gf = np.percentile(ref_db, pout * 100)
-        per = [(e, np.percentile(s, pout * 100)) for e, _, s in swap_db]
+        per = [(lab, np.percentile(s, pout * 100)) for lab, s, *_ in swap_db]
         e_best, gs = max(per, key=lambda t: t[1])
         gains.append((pout, gf, per, gs - gf))
         if xmin <= pout <= xmax:
@@ -381,7 +467,8 @@ def main():
 
     ax.set_xlabel("outage probability  $P(\\Gamma_{min} < \\Gamma_{th})$", fontsize=14)
     ax.set_ylabel("weakest-user power threshold  $\\Gamma_{th}$  (dB)", fontsize=14)
-    ax.set_title(f"Weakest-user outage: {U} Users, {rpu} RBG/user", fontsize=12.5)
+    ax.set_title(f"Weakest-user outage: {U} Users, {rpu} RBG/user"
+                 + (" (by policy)" if a.by_policy else ""), fontsize=12.5)
     ax.grid(alpha=0.3, which="both")
     ax.legend(fontsize=11, loc="lower right")
     fig.tight_layout()
@@ -392,7 +479,16 @@ def main():
     with open(txt, "w") as f:
         f.write(f"weakest-user outage — {a.label or os.path.basename(first)}\n"
                 f"users={U} RUs={R} rus_per_user={rpu} (from {rpu_src})\n"
-                f"baselines from: {base['path']}\n")
+                f"baselines from: {base['path']}\n"
+                f"swap curve: swap-ON periods only"
+                + ("" if not a.no_ab_split else " (A/B split DISABLED via --no-ab-split)")
+                + (f"\nby-policy: one curve per applied policy (phase-trim={a.phase_trim} periods)"
+                   if a.by_policy else "") + "\n")
+        if has_measured_off:
+            f.write(f"measured operational (swap-OFF): "
+                    f"1%={np.percentile(db(base_ach_off),1):.2f} dB  "
+                    f"0.1%={np.percentile(db(base_ach_off),0.1):.2f} dB  "
+                    f"({len(base_ach_off)} periods)\n")
         if has_best:
             f.write(f"best fixed (by {a.best_by}): user->RUs {best_asg}\n"
                     + "\n".join(check) + "\n\n"
@@ -407,15 +503,17 @@ def main():
                 + "\n")
         for pout, gf, per, g in gains:
             f.write(f"Pout={pout:.1%}: {ref_name}={gf:.2f} dB  random="
-                    f"{np.percentile(rn_db, pout*100):.2f} dB\n")
-            for e, gs in per:
-                f.write(f"    eps={e}: {gs:.2f} dB   gain vs {ref_name}={gs-gf:+.2f} dB\n")
+                    f"{np.percentile(rn_db, pout*100):.2f} dB"
+                    + (f"  operational(measured)={np.percentile(db(base_ach_off), pout*100):.2f} dB"
+                       if has_measured_off else "") + "\n")
+            for lab, gs in per:
+                f.write(f"    {lab}: {gs:.2f} dB   gain vs {ref_name}={gs-gf:+.2f} dB\n")
         f.write("mean floor: "
                 + (f"{ref_name}={ref_db.mean():.2f}  " if ref_db is not None else "")
-                + "  ".join(f"eps={e}:{s.mean():.2f}" for e, _, s in swap_db) + "\n")
+                + "  ".join(f"{lab}:{s.mean():.2f}" for lab, s, *_ in swap_db) + "\n")
     for pout, gf, per, g in gains:
         print(f"Pout={pout:.1%}: {ref_name}={gf:.2f}  " +
-              "  ".join(f"eps={e}:{gs:.2f} ({gs-gf:+.2f})" for e, gs in per))
+              "  ".join(f"{lab}:{gs:.2f} ({gs-gf:+.2f})" for lab, gs in per))
     print("wrote", a.out, "and", txt)
 
 

@@ -1,0 +1,51 @@
+swap_bler — 20261223_1424_E15_4U_3RBG_per_UE
+note: Full 30 minutes capture, with swap periodic, all swap algo turn by turn, bler evaluation and mcs at 8, and data rate at 0.4
+
+## config (for cross-run comparison)
+  MCS=8  users=4  RBGs=12  rus_per_user=3  rbs_per_ru=8  N_PRB=104  occupancy=92%
+  swap_period=24 ms  policy(count)=ggm:28381,none:28300,wrf:28300,wuf:28389  epsilon=1  mobility=static  speed=n/a
+
+## [1] per-user measured DL BLER
+  overall BLER = 10.3%  (3242931 TBs)
+  u0       BLER =   6.1%  (778811 TBs)
+  u1       BLER =   6.1%  (848977 TBs)
+  u2       BLER =  21.5%  (889310 TBs)
+  u3       BLER =   6.0%  (725833 TBs)
+
+## [2] BLER vs served power (waterfall, bins with >=30 TBs)
+   -27.5 dB : BLER  91.0%  (357 TBs)
+   -26.5 dB : BLER  50.7%  (521 TBs)
+   -25.5 dB : BLER  18.3%  (1282 TBs)
+   -24.5 dB : BLER  11.5%  (4698 TBs)
+   -23.5 dB : BLER  13.3%  (12910 TBs)
+   -22.5 dB : BLER  18.0%  (24309 TBs)
+   -21.5 dB : BLER  26.6%  (68404 TBs)
+   -20.5 dB : BLER  21.5%  (177164 TBs)
+   -19.5 dB : BLER  11.5%  (246837 TBs)
+   -18.5 dB : BLER   8.8%  (215942 TBs)
+   -17.5 dB : BLER  10.9%  (317288 TBs)
+   -16.5 dB : BLER  11.3%  (595488 TBs)
+   -15.5 dB : BLER   9.1%  (561241 TBs)
+   -14.5 dB : BLER   7.1%  (246504 TBs)
+   -13.5 dB : BLER   6.3%  (182270 TBs)
+   -12.5 dB : BLER   6.4%  (164635 TBs)
+   -11.5 dB : BLER   6.5%  (141438 TBs)
+   -10.5 dB : BLER   6.4%  (116462 TBs)
+    -9.5 dB : BLER   6.9%  (77339 TBs)
+    -8.5 dB : BLER   6.4%  (36679 TBs)
+    -7.5 dB : BLER   6.0%  (10773 TBs)
+    -6.5 dB : BLER   7.7%  (4160 TBs)
+    -5.5 dB : BLER  10.2%  (2600 TBs)
+    -4.5 dB : BLER  13.0%  (2523 TBs)
+    -3.5 dB : BLER  22.2%  (3848 TBs)
+    -2.5 dB : BLER  21.6%  (5217 TBs)
+    -1.5 dB : BLER  16.4%  (3880 TBs)
+    -0.5 dB : BLER  12.9%  (2772 TBs)
+     0.5 dB : BLER   9.2%  (3921 TBs)
+     1.5 dB : BLER   7.4%  (3439 TBs)
+
+## [3] measured WEAKEST-USER BLER per phase (off vs swap / rotation)
+  ggm      weakest-user BLER =  12.0%  (179096 TBs)
+  off      weakest-user BLER =  20.3%  (322945 TBs)
+  wrf      weakest-user BLER =  11.7%  (188818 TBs)
+  wuf      weakest-user BLER =  11.3%  (168176 TBs)
