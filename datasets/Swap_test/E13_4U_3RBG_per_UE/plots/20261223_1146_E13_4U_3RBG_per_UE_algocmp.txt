@@ -1,0 +1,22 @@
+swap-policy comparison — 20261223_1146_E13_4U_3RBG_per_UE
+slots=14300 users=4 RUs=12 rus_per_user=3 (gNB logged policy=wrf, epsilon=1)
+
+curve           mean(dB)   @1%(dB)   @5%(dB)  gain/fixed  opt gap  py-ref us
+----------------------------------------------------------------------------
+best-fixed*       -21.80    -25.26    -23.96       +0.00     1.00          -
+WRF eps=1         -21.02    -23.45    -22.76       +0.78     0.22     17.102
+WRF eps=2         -20.90    -23.23    -22.59       +0.90     0.10     24.355
+WRF eps=4         -20.85    -23.15    -22.51       +0.94     0.05     37.573
+GGM eps=1         -21.02    -23.45    -22.76       +0.78     0.22     15.397
+GGM eps=2         -20.90    -23.22    -22.59       +0.89     0.10     20.591
+GGM eps=4         -20.90    -23.21    -22.58       +0.90     0.10     30.713
+WUF eps=4         -20.85    -23.15    -22.51       +0.95     0.05     37.620
+Max-min           -20.80    -23.09    -22.44       +0.99     0.00   7689.453
+Pref              -20.80    -23.09    -22.45       +0.99     0.01    405.505
+Bulk              -20.81    -23.10    -22.45       +0.99     0.01    183.947
+optimal           -20.80    -23.09    -22.44       +1.00     0.00          -
+
+py-ref us = python decision time per slot on this CPU; a RELATIVE reference only, not a gNB hardware result.
+opt gap   = mean(optimal) - mean(curve) in dB; lower is better.
+optimal   = exhaustive_maxmin (exact, branch-and-bound) on every slot.
+best-fixed* = best static assignment found by local search (exhaustive enumeration too large at this U/R/rpu).
