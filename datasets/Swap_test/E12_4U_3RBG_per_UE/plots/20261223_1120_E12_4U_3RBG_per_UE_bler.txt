@@ -1,0 +1,48 @@
+swap_bler — 20261223_1120_E12_4U_3RBG_per_UE
+note: Swap on off test along with test for all edits. test bler evaluation, logging gnb log for evaluation
+
+## config (for cross-run comparison)
+  MCS=6  users=4  RBGs=12  rus_per_user=3  rbs_per_ru=8  N_PRB=104  occupancy=92%
+  swap_period=38 ms  policy(count)=wrf:7726  epsilon=1  mobility=static  speed=n/a
+
+## [1] per-user measured DL BLER
+  overall BLER = 1.4%  (282593 TBs)
+  u0       BLER =   0.7%  (69764 TBs)
+  u1       BLER =   1.3%  (77888 TBs)
+  u2       BLER =   2.1%  (78782 TBs)
+  u3       BLER =   1.7%  (56159 TBs)
+
+## [2] BLER vs served power (waterfall, bins with >=30 TBs)
+   -26.5 dB : BLER   0.0%  (58 TBs)
+   -25.5 dB : BLER   0.0%  (172 TBs)
+   -24.5 dB : BLER   0.0%  (344 TBs)
+   -23.5 dB : BLER   1.3%  (986 TBs)
+   -22.5 dB : BLER   1.3%  (3909 TBs)
+   -21.5 dB : BLER   1.2%  (13384 TBs)
+   -20.5 dB : BLER   0.9%  (18058 TBs)
+   -19.5 dB : BLER   1.3%  (19055 TBs)
+   -18.5 dB : BLER   2.3%  (20061 TBs)
+   -17.5 dB : BLER   1.6%  (21376 TBs)
+   -16.5 dB : BLER   1.1%  (23664 TBs)
+   -15.5 dB : BLER   1.2%  (21548 TBs)
+   -14.5 dB : BLER   1.1%  (19131 TBs)
+   -13.5 dB : BLER   1.2%  (20151 TBs)
+   -12.5 dB : BLER   1.8%  (18077 TBs)
+   -11.5 dB : BLER   1.8%  (19195 TBs)
+   -10.5 dB : BLER   1.9%  (22584 TBs)
+    -9.5 dB : BLER   1.5%  (15917 TBs)
+    -8.5 dB : BLER   1.2%  (10806 TBs)
+    -7.5 dB : BLER   1.7%  (6180 TBs)
+    -6.5 dB : BLER   2.5%  (2360 TBs)
+    -5.5 dB : BLER   0.3%  (880 TBs)
+    -4.5 dB : BLER   0.3%  (686 TBs)
+    -3.5 dB : BLER   1.4%  (933 TBs)
+    -2.5 dB : BLER   0.4%  (962 TBs)
+    -1.5 dB : BLER   0.0%  (541 TBs)
+    -0.5 dB : BLER   1.0%  (525 TBs)
+     0.5 dB : BLER   1.4%  (276 TBs)
+     1.5 dB : BLER   0.0%  (167 TBs)
+
+## [3] measured WEAKEST-USER BLER per phase (off vs swap / rotation)
+  off      weakest-user BLER =   0.9%  (44254 TBs)
+  wrf      weakest-user BLER =   1.1%  (24147 TBs)
