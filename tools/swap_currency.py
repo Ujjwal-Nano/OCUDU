@@ -15,6 +15,9 @@ or compare a run without shipping the raw logs.
      lost because the swap acts on sub-dB margins finer than the CSI moves over
      one period. (NOT a channel-aging claim: with two snapshots drift and
      estimation noise are indistinguishable — reported as "currency".)
+     PHASE-AWARE: under an A/B (swap on/off) run this section uses ONLY the
+     swap-enabled periods, so the A/B toggle (fixed<->swapped at a phase
+     boundary) is never miscounted as a CSI-driven swap.
 
   2. Parsimonious (margin-guarded) swap sweep  (offline WRF replay, needs swap_policies.py)
      Re-replays WRF but only EXECUTES a swap when the weakest-user floor gain
@@ -62,9 +65,9 @@ except Exception:
 
 
 def load(path, min_users, rpu_arg):
-    T = []; C = []; ASG = []; CONN = []
+    T = []; C = []; ASG = []; CONN = []; SWEN = []
     U0 = None; R0 = None; rpu = rpu_arg; eps = None
-    pols = {}; swen = []
+    pols = {}
     for ln in open(path):
         ln = ln.strip()
         if not ln.startswith("{"):
@@ -77,7 +80,6 @@ def load(path, min_users, rpu_arg):
         if rpu is None: rpu = d.get("rus_per_user")
         p = d.get("policy")
         if p is not None: pols[p] = pols.get(p, 0) + 1
-        if "swap_enabled" in d: swen.append(bool(d["swap_enabled"]))
         us = [e for e in d.get("users", []) if e.get("rnti", 1) != 0 and e.get("csi")]
         if len(us) < min_users:
             continue
@@ -102,13 +104,16 @@ def load(path, min_users, rpu_arg):
         T.append(float(d.get("t", len(T))))
         C.append(Cp); ASG.append(asg)
         CONN.append(bool((Cp.max(1) > 1e-5).all()))
+        # per-KEPT-period swap_enabled, aligned 1:1 with T/C/ASG/CONN.
+        # default True so non-A/B logs (no field) behave exactly as before.
+        SWEN.append(bool(d.get("swap_enabled", True)))
     if not C:
         sys.exit("swap_currency: no usable periods in %s" % path)
     if rpu in (None, 0): rpu = max(1, R0 // U0)
-    swen_frac = (float(np.mean(swen)) if swen else None)
+    swen_frac = (float(np.mean(SWEN)) if SWEN else None)
     meta = dict(U=U0, R=R0, rpu=int(rpu), epsilon=eps, n=len(C),
                 policies=pols, swap_on_frac=swen_frac)
-    return np.array(T), C, ASG, np.array(CONN), meta
+    return np.array(T), C, ASG, np.array(CONN), np.array(SWEN, bool), meta
 
 
 def modal_period(T, CONN):
@@ -124,7 +129,7 @@ def floor_rus(user_rus, C):
     return min(sum(C[u][r] for r in rus) for u, rus in enumerate(user_rus))
 
 
-def currency(T, C, ASG, CONN, U, per):
+def currency(T, C, ASG, CONN, SWEN, U, per):
     if not any((a >= 0).any() for a in ASG):
         return None
     out = {}
@@ -132,6 +137,11 @@ def currency(T, C, ASG, CONN, U, per):
         nsw = cp = 0; dd_s = dr_s = 0.0
         for i in range(1, len(C) - H):
             if not (CONN[i - 1] and CONN[i] and CONN[i + H]):
+                continue
+            # phase-aware: the swap decided at i must be a real CSI-driven swap
+            # WITHIN an ON phase (both i-1 and i swap-enabled). This excludes OFF
+            # periods and the A/B boundary toggles (fixed<->swapped).
+            if not (SWEN[i - 1] and SWEN[i]):
                 continue
             if not (0.5 * per < T[i] - T[i - 1] < 1.5 * per):
                 continue
@@ -239,10 +249,13 @@ def write_sidecar(path, cf, per, cur, guard, cad):
     L.append("## config (for cross-run comparison)")
     L += ["  " + s for s in config_lines(cf)]
     if len(cf["policy"].split(",")) > 1:
-        L.append("  WARNING: multiple policies in this log (rotation/A-B run) — "
-                 "section [1] mixes policies; run a single-WRF capture for a clean currency number.")
+        L.append("  WARNING: multiple policies in this log (rotation run) — "
+                 "section [1] mixes policies; run a single-policy capture for a clean currency number.")
     L.append("")
-    L.append("## [1] CSI-currency / margin-floor (logged allocations)")
+    L.append("## [1] CSI-currency / margin-floor (logged allocations, swap-enabled periods only)")
+    if cf["swap_on_frac"] is not None and cf["swap_on_frac"] < 0.99:
+        L.append("  (A/B run: OFF periods and phase boundaries excluded; swap_on=%.0f%%)"
+                 % (100 * cf["swap_on_frac"]))
     if cur is None:
         L.append("  (log has no allocation field 'rus' — skipped)")
     else:
@@ -362,13 +375,13 @@ def main():
     ap.add_argument("--note", default=None)
     a = ap.parse_args()
 
-    T, C, ASG, CONN, meta = load(a.swaplog, a.min_users, a.rus_per_user)
+    T, C, ASG, CONN, SWEN, meta = load(a.swaplog, a.min_users, a.rus_per_user)
     per = modal_period(T, CONN)
     U, rpu = meta["U"], meta["rpu"]
     taus = [float(x) for x in a.tau_list.split(",") if x.strip()]
     Ks = [int(x) for x in a.cadence_list.split(",") if x.strip()]
 
-    cur = currency(T, C, ASG, CONN, U, per)
+    cur = currency(T, C, ASG, CONN, SWEN, U, per)
     guard = guard_sweep(T, C, CONN, U, rpu, per, taus)
     cad = cadence_sweep(T, C, CONN, U, rpu, per, Ks)
 

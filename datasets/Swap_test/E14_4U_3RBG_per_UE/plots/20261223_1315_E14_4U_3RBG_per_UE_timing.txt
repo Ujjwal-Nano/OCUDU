@@ -1,0 +1,17 @@
+decision cost — 20261223_1315_E14_4U_3RBG_per_UE
+method             mean_us    p99_us
+------------------------------------
+[sweep]
+WRF $\epsilon$=1     0.826     1.008
+WRF $\epsilon$=2     0.996     1.317
+WRF $\epsilon$=4     1.291     1.835
+GGM $\epsilon$=1     0.696     0.814
+GGM $\epsilon$=2     0.796     1.004
+GGM $\epsilon$=4     0.988     1.388
+WUF $\epsilon$=4     1.308     1.839
+[all algos]
+WRF $\epsilon$=4     1.291     1.835
+WUF $\epsilon$=4     1.308     1.839
+GGM $\epsilon$=4     0.988     1.388
+Pref                 2.564     3.131
+Bulk                 2.586     2.741

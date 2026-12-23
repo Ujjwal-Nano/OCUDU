@@ -1,0 +1,50 @@
+swap_bler — 20261223_1315_E14_4U_3RBG_per_UE
+note: Full 30 minutes capture, with swap on/off, bler evaluation and mcs at 8, and data rate at 0.4
+
+## config (for cross-run comparison)
+  MCS=8  users=4  RBGs=12  rus_per_user=3  rbs_per_ru=8  N_PRB=104  occupancy=92%
+  swap_period=24 ms  policy(count)=wrf:78405  epsilon=1  mobility=static  speed=n/a
+
+## [1] per-user measured DL BLER
+  overall BLER = 8.5%  (2568808 TBs)
+  u0       BLER =  14.5%  (672280 TBs)
+  u1       BLER =   5.9%  (696867 TBs)
+  u2       BLER =   6.5%  (709872 TBs)
+  u3       BLER =   6.8%  (489789 TBs)
+
+## [2] BLER vs served power (waterfall, bins with >=30 TBs)
+   -28.5 dB : BLER  61.0%  (200 TBs)
+   -27.5 dB : BLER  51.7%  (5477 TBs)
+   -26.5 dB : BLER  41.1%  (48942 TBs)
+   -25.5 dB : BLER  27.2%  (119079 TBs)
+   -24.5 dB : BLER  15.9%  (114490 TBs)
+   -23.5 dB : BLER   9.7%  (67938 TBs)
+   -22.5 dB : BLER   7.1%  (49595 TBs)
+   -21.5 dB : BLER   6.9%  (44205 TBs)
+   -20.5 dB : BLER   6.2%  (45219 TBs)
+   -19.5 dB : BLER   6.8%  (84859 TBs)
+   -18.5 dB : BLER   6.6%  (122338 TBs)
+   -17.5 dB : BLER   6.5%  (185100 TBs)
+   -16.5 dB : BLER   5.9%  (266429 TBs)
+   -15.5 dB : BLER   5.9%  (310944 TBs)
+   -14.5 dB : BLER   6.1%  (301815 TBs)
+   -13.5 dB : BLER   6.2%  (269985 TBs)
+   -12.5 dB : BLER   6.3%  (213512 TBs)
+   -11.5 dB : BLER   5.9%  (144859 TBs)
+   -10.5 dB : BLER   5.9%  (85276 TBs)
+    -9.5 dB : BLER   5.9%  (44467 TBs)
+    -8.5 dB : BLER   5.6%  (14556 TBs)
+    -7.5 dB : BLER   7.7%  (7072 TBs)
+    -6.5 dB : BLER   9.6%  (4528 TBs)
+    -5.5 dB : BLER   6.7%  (2791 TBs)
+    -4.5 dB : BLER  10.1%  (2459 TBs)
+    -3.5 dB : BLER  11.9%  (1999 TBs)
+    -2.5 dB : BLER   5.9%  (1360 TBs)
+    -1.5 dB : BLER   6.9%  (1013 TBs)
+    -0.5 dB : BLER  13.0%  (1185 TBs)
+     0.5 dB : BLER  12.8%  (1378 TBs)
+     1.5 dB : BLER  11.1%  (1355 TBs)
+
+## [3] measured WEAKEST-USER BLER per phase (off vs swap / rotation)
+  off      weakest-user BLER =  16.2%  (437113 TBs)
+  wrf      weakest-user BLER =  11.9%  (217841 TBs)
