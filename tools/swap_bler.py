@@ -158,6 +158,7 @@ def load_swap(path, min_users=DEFAULT_MIN_USERS, stale_n=0, guard_s=0.0,
     if rpu in (None, 0): rpu = max(1, R // U)
     n = len(kept)
     served = np.zeros((n, U)); wrbg = np.zeros((n, U))
+    fbw = np.full((n, U), np.nan); fbmean = np.full((n, U), np.nan)  # full-band (policy-indep)
     pol = []; swen = np.zeros(n, int); rnti2u = {}
     uw = np.empty(n, dtype=np.int64); prev_uw = 0; prev_slot = None
     T = []
@@ -167,6 +168,9 @@ def load_swap(path, min_users=DEFAULT_MIN_USERS, stale_n=0, guard_s=0.0,
             rus = [rb for rb in (e.get("rus") or []) if 0 <= rb < len(csi)]
             served[i, u] = e.get("served", float(sum(csi[rb] for rb in rus)) if rus else 0.0)
             wrbg[i, u] = float(min(csi[rb] for rb in rus)) if rus else float(csi.min())
+            val = csi[csi > CSI_FLOOR]       # ALL RUs = the measured channel, not the allocated slice
+            if val.size:
+                fbw[i, u] = float(val.min()); fbmean[i, u] = float(val.mean())
             rnti2u[int(e["rnti"])] = u
         pol.append(r["pol"]); swen[i] = r["se"]
         s = r["slot"]
@@ -185,7 +189,49 @@ def load_swap(path, min_users=DEFAULT_MIN_USERS, stale_n=0, guard_s=0.0,
     meta = dict(U=U, R=R, rpu=int(rpu), epsilon=eps, policies=pols, per=per,
                 filters=dict(min_users=mu, reconnect_guard_s=guard_s, drop_stale=stale_n,
                              tmin=tmin, tmax=tmax, csi_floor=CSI_FLOOR))
-    return (uw, served, wrbg, np.array(pol, object), swen, conn, phase_idx, rnti2u, meta)
+    return (uw, served, wrbg, np.array(pol, object), swen, conn, phase_idx, rnti2u,
+            fbw, fbmean, meta)
+
+
+def channel_match(fbw, fbmean, swen, conn, phase_idx, trim, U):
+    """CROSS-CHECK: did each user see the SAME channel in OFF and WRF phases?
+
+    Uses the full-band per-user CSI from the swap log (ALL RUs, policy-independent)
+    split by the exact A/B phase of each slot. If a user's channel distribution
+    matches across phases, a per-user OFF-vs-WRF BLER gap is a POLICY effect; if it
+    differs, the two phases saw different channels and the BLER gap is a confound.
+
+      mean  = full-band average gain (overall channel level)
+      wP10/P5/P1 = low tail of the per-slot weakest RBG (the decode-relevant notch)
+      KS = max CDF gap between the two phases' weakest-RBG distributions (0 = identical)
+    """
+    keep = conn & (phase_idx >= trim)
+    off = keep & (swen == 0); on = keep & (swen == 1)
+
+    def q(x):
+        x = x[np.isfinite(x) & (x > EPS)]
+        if x.size == 0:
+            return None
+        xd = 10.0 * np.log10(x)
+        return dict(n=int(x.size), mean=float(xd.mean()), vals=np.sort(xd),
+                    p10=float(np.percentile(xd, 10)), p5=float(np.percentile(xd, 5)),
+                    p1=float(np.percentile(xd, 1)))
+
+    def ks(a, b):
+        if not a or not b:
+            return None
+        lo = min(a["vals"][0], b["vals"][0]); hi = max(a["vals"][-1], b["vals"][-1])
+        g = np.linspace(lo, hi, 400)
+        ca = np.searchsorted(a["vals"], g) / a["n"]
+        cb = np.searchsorted(b["vals"], g) / b["n"]
+        return float(np.max(np.abs(ca - cb)))
+
+    rows = []
+    for u in range(U):
+        o, w = q(fbw[off, u]), q(fbw[on, u])
+        om, wm = q(fbmean[off, u]), q(fbmean[on, u])
+        rows.append(dict(u=u, off=o, wrf=w, offm=om, wrfm=wm, ks=ks(o, w)))
+    return dict(rows=rows, n_off=int(off.sum()), n_on=int(on.sum()))
 
 
 def analyse(dl_path, uw_sw, served, wrbg, pol_sw, swen, rnti2u, U, grid,
@@ -197,7 +243,9 @@ def analyse(dl_path, uw_sw, served, wrbg, pol_sw, swen, rnti2u, U, grid,
     tot = np.zeros(U); nk = np.zeros(U)                         # per user (first-tx)
     wtot = np.zeros(nb); wnk = np.zeros(nb)                     # pooled gain->BLER
     wtot_u = np.zeros((U, nb)); wnk_u = np.zeros((U, nb))       # per-user gain->BLER
-    ptot = {}; pnk = {}                                         # per phase (weakest user)
+    ptot = {}; pnk = {}                                         # per phase (power-weakest user)
+    otot = {}; onk = {}                                         # per phase (OVERALL, all users)
+    uptot = np.zeros((U, 2)); upnk = np.zeros((U, 2))           # per (user, phase): col0=off col1=on
     overall_tot = overall_nk = 0
     c_total = c_firsttx = c_retx = c_dtx = c_trans = c_nojoin = 0
     has_newschema = False
@@ -254,15 +302,20 @@ def analyse(dl_path, uw_sw, served, wrbg, pol_sw, swen, rnti2u, U, grid,
             if 0 <= b < nb:
                 wtot[b] += 1; wnk[b] += nack
                 wtot_u[u, b] += 1; wnk_u[u, b] += nack
-        if u == weak_of[j]:
-            ph = (pol_sw[j] or "?") if swen[j] else "off"
+        on = int(swen[j])                                  # 1 = swap on, 0 = off
+        ph = (pol_sw[j] or "?") if on else "off"
+        otot[ph] = otot.get(ph, 0) + 1                      # overall per phase
+        onk[ph] = onk.get(ph, 0) + nack
+        uptot[u, on] += 1                                   # per-user per phase
+        upnk[u, on] += nack
+        if u == weak_of[j]:                                # power-weakest per phase (kept)
             ptot[ph] = ptot.get(ph, 0) + 1
             pnk[ph] = pnk.get(ph, 0) + nack
     counts = dict(total=c_total, firsttx=c_firsttx, retx=c_retx, dtx=c_dtx,
                   trans=c_trans, nojoin=c_nojoin, newschema=has_newschema)
     return dict(tot=tot, nk=nk, wtot=wtot, wnk=wnk, wtot_u=wtot_u, wnk_u=wnk_u,
-                ptot=ptot, pnk=pnk, counts=counts,
-                overall=(overall_nk / max(overall_tot, 1), overall_tot))
+                ptot=ptot, pnk=pnk, otot=otot, onk=onk, uptot=uptot, upnk=upnk,
+                counts=counts, overall=(overall_nk / max(overall_tot, 1), overall_tot))
 
 
 def gain_threshold(grid, wtot, wnk, target, min_n=30):
@@ -370,6 +423,39 @@ def write_sidecar(path, cf, res, lab, U, thr, grid):
         if t:
             L.append("  %-8s BLER = %6.2f%%  (%d TBs)" % (lab[u], 100 * res["nk"][u] / t, int(t)))
     L.append("")
+    # headline: does swap lift it? OVERALL + PER-USER, OFF (fixed) vs WRF (swap).
+    ot = res.get("otot", {})
+    if sum(1 for k in ot if k != "off") and ot.get("off", 0):
+        onk_ = res["onk"]
+        offn = ot.get("off", 0); offb = 100 * onk_.get("off", 0) / max(offn, 1)
+        onn = sum(v for k, v in ot.items() if k != "off")
+        onb = 100 * sum(onk_[k] for k in ot if k != "off") / max(onn, 1)
+        L.append("## [1b] first-tx BLER per phase — OFF (fixed) vs WRF (swap)   [+delta = swap lifts it]")
+        L.append("  OVERALL    OFF %6.2f%% (%d)  |  WRF %6.2f%% (%d)   delta %+6.2f pp"
+                 % (offb, offn, onb, onn, offb - onb))
+        up = res["uptot"]; un = res["upnk"]
+        for u in range(U):
+            no, non = up[u, 0], up[u, 1]
+            if no or non:
+                bo = 100 * un[u, 0] / max(no, 1); bn = 100 * un[u, 1] / max(non, 1)
+                L.append("  %-8s   OFF %6.2f%% (%d)  |  WRF %6.2f%% (%d)   delta %+6.2f pp"
+                         % (lab[u], bo, int(no), bn, int(non), bo - bn))
+        L.append("")
+    cm = res.get("chan")
+    if cm:
+        L.append("## [4] CROSS-CHECK: per-user channel OFF vs WRF  (full-band CSI, policy-independent, by slot)")
+        L.append("  periods used:  OFF %d   WRF %d    [if a user's channel matches, its BLER gap is the policy]"
+                 % (cm["n_off"], cm["n_on"]))
+        L.append("  mean=full-band avg gain (dB); wP10/P5/P1=weakest-RBG low tail (dB); KS=0 means identical channel")
+        for r in cm["rows"]:
+            o, w, om, wm = r["off"], r["wrf"], r["offm"], r["wrfm"]
+            if o and w and om and wm:
+                L.append("  %-8s OFF mean%6.2f wP10%6.2f wP5%6.2f wP1%6.2f | "
+                         "WRF mean%6.2f wP10%6.2f wP5%6.2f wP1%6.2f | Δmean%+5.2f dB  KS %.3f"
+                         % (lab[r["u"]], om["mean"], o["p10"], o["p5"], o["p1"],
+                            wm["mean"], w["p10"], w["p5"], w["p1"],
+                            om["mean"] - wm["mean"], r["ks"]))
+        L.append("")
     L.append("## [2] first-tx BLER vs weakest-RBG gain (pooled, bins >=30 TBs)")
     cen = 0.5 * (grid[:-1] + grid[1:])
     for b in range(len(res["wtot"])):
@@ -434,14 +520,24 @@ def make_figure(out, cf, res, lab, U, thr, grid, wrbg, conn, swen, pol_sw):
         # (3) A/B per phase, or outage CCDF with decode threshold
         a = ax[2]
         if len(res["ptot"]) > 1:
-            pls = sorted(res["ptot"])
-            bl = [100 * res["pnk"][p] / max(res["ptot"][p], 1) for p in pls]
-            a.bar(range(len(pls)), bl, color="tab:green")
-            for i, b in enumerate(bl):
-                a.text(i, b + 0.3, "%.1f" % b, ha="center", fontsize=8)
-            a.set_xticks(range(len(pls))); a.set_xticklabels(pls, rotation=20)
-            a.set_ylabel("weakest-user first-tx BLER (%)")
-            a.set_title("(3) Weakest-user BLER per phase")
+            # per-user OFF (fixed) vs WRF (swap) + overall — "does swap lift it?"
+            up = res["uptot"]; un = res["upnk"]; ot = res["otot"]; onk = res["onk"]
+            us = [u for u in range(U) if (up[u, 0] + up[u, 1]) > 0]
+            off_b = [100 * un[u, 0] / max(up[u, 0], 1) for u in us]
+            on_b = [100 * un[u, 1] / max(up[u, 1], 1) for u in us]
+            offn = ot.get("off", 0); onn = sum(v for k, v in ot.items() if k != "off")
+            off_b.append(100 * onk.get("off", 0) / max(offn, 1))
+            on_b.append(100 * sum(onk[k] for k in ot if k != "off") / max(onn, 1))
+            xs = np.arange(len(us) + 1); w = 0.38
+            a.bar(xs - w / 2, off_b, w, label="OFF (fixed)", color="tab:orange")
+            a.bar(xs + w / 2, on_b, w, label="WRF (swap)", color="tab:green")
+            for i, (bo, bn) in enumerate(zip(off_b, on_b)):
+                a.text(i - w / 2, bo + 0.3, "%.1f" % bo, ha="center", fontsize=6)
+                a.text(i + w / 2, bn + 0.3, "%.1f" % bn, ha="center", fontsize=6)
+            a.set_xticks(xs); a.set_xticklabels([lab[u] for u in us] + ["all"])
+            a.set_ylabel("first-tx DL BLER (%)")
+            a.set_title("(3) OFF vs WRF per user  [lower WRF = swap lifts it]")
+            a.legend(fontsize=7)
         else:
             # bottleneck weakest-RBG gain per period (fully-connected only)
             bott = db(wrbg[conn].min(axis=1)) if conn.any() else db(wrbg.min(axis=1))
@@ -487,12 +583,15 @@ def main():
     add_filter_args(ap)               # ignore-policy flags (min-users,
     a = ap.parse_args()               # reconnect-guard, drop-stale, phase-trim, tmin/tmax)
 
-    (uw_sw, served, wrbg, pol_sw, swen, conn, phase_idx, rnti2u, meta) = load_swap(
+    (uw_sw, served, wrbg, pol_sw, swen, conn, phase_idx, rnti2u,
+     fbw, fbmean, meta) = load_swap(
         a.swap, min_users=a.min_users, stale_n=a.drop_stale, guard_s=a.reconnect_guard,
         tmin=a.tmin, tmax=a.tmax, rpu_arg=a.rus_per_user)
     U = meta["U"]
     res = analyse(a.dl_harq, uw_sw, served, wrbg, pol_sw, swen, rnti2u, U, CEN_GRID,
                   phase_idx, a.phase_trim)
+    if (swen == 0).any() and (swen == 1).any():      # A/B run -> channel cross-check
+        res["chan"] = channel_match(fbw, fbmean, swen, conn, phase_idx, a.phase_trim, U)
     lab = user_labels(U, rnti2u, a.sessions)
     targets = [float(x) for x in a.bler_targets.split(",") if x.strip()]
     thr = [(t, gain_threshold(CEN_GRID, res["wtot"], res["wnk"], t)) for t in targets] \
