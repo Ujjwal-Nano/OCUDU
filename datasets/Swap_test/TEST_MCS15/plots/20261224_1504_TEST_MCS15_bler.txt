@@ -1,0 +1,50 @@
+swap_bler — 20261224_1504_TEST_MCS15
+note: test
+
+## config (for cross-run comparison)
+  MCS=15  users=4  RBGs=12  rus_per_user=3  rbs_per_ru=8  N_PRB=104  occupancy=92%
+  swap_period=24 ms  policy(count)=wrf:10602  epsilon=1  mobility=static  speed=n/a
+  filters: min_users=4  reconnect_guard=2.0s  drop_stale=50  tmin=None  tmax=None  csi_floor=1e-07
+
+## [0] TB accounting
+  169603 TBs total | 150059 first-tx | 19544 retx (excl) | 3642 DTX (excl) | 3471 transient (excl) | 0 unjoined
+
+## [1] per-user first-tx DL BLER
+  overall BLER = 8.01%  (142946 first-tx TBs)
+  u0       BLER =   3.54%  (37859 TBs)
+  u1       BLER =   1.48%  (37010 TBs)
+  u2       BLER =  25.26%  (36709 TBs)
+  u3       BLER =   0.93%  (31368 TBs)
+
+## [2] first-tx BLER vs weakest-RBG gain (pooled, bins >=30 TBs)
+   -33.5 dB : BLER   0.00%  (47 TBs)
+   -32.5 dB : BLER   0.00%  (128 TBs)
+   -31.5 dB : BLER   0.32%  (316 TBs)
+   -30.5 dB : BLER   0.55%  (364 TBs)
+   -29.5 dB : BLER   6.12%  (752 TBs)
+   -28.5 dB : BLER   8.51%  (1868 TBs)
+   -27.5 dB : BLER   9.36%  (2339 TBs)
+   -26.5 dB : BLER  10.97%  (1641 TBs)
+   -25.5 dB : BLER  12.30%  (1529 TBs)
+   -24.5 dB : BLER  34.99%  (13622 TBs)
+   -23.5 dB : BLER  16.85%  (6847 TBs)
+   -22.5 dB : BLER   6.75%  (5760 TBs)
+   -21.5 dB : BLER   3.36%  (37026 TBs)
+   -20.5 dB : BLER   5.76%  (28982 TBs)
+   -19.5 dB : BLER   4.54%  (24442 TBs)
+   -18.5 dB : BLER   2.90%  (5077 TBs)
+   -17.5 dB : BLER   1.50%  (3002 TBs)
+   -16.5 dB : BLER   1.19%  (2105 TBs)
+   -15.5 dB : BLER   2.03%  (1775 TBs)
+   -14.5 dB : BLER   1.94%  (2011 TBs)
+   -13.5 dB : BLER   1.26%  (1426 TBs)
+   -12.5 dB : BLER   0.98%  (511 TBs)
+   -11.5 dB : BLER   1.41%  (496 TBs)
+   -10.5 dB : BLER   0.35%  (565 TBs)
+    -9.5 dB : BLER   0.00%  (165 TBs)
+    -6.5 dB : BLER   0.00%  (35 TBs)
+    -5.5 dB : BLER   0.00%  (68 TBs)
+
+## [3] measured WEAKEST-USER first-tx BLER per phase (off vs swap)
+  off      weakest-user BLER =   2.32%  (20328 TBs)
+  wrf      weakest-user BLER =   2.26%  (11967 TBs)

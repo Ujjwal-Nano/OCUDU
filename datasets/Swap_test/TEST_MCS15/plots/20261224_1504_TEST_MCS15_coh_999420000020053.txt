@@ -1,0 +1,8 @@
+user         : 999420000020053
+file         : /home/tud/OCUDU/datasets/Swap_test/TEST_MCS15/20261224_1504_TEST_MCS15.rb.jsonl.gz
+samples      : 8664   duration 1.4 min   rate 100.0/s
+avg window   : 1000 ms (100 samples)
+re-attach guard: 10s x2 around 0 event(s)
+RBs sounded  : 104   RBG size K=8 → 13 RBGs
+Tc(0.5)      : 13.625 s
+Bc(0.5)      : 19.80 MHz   (RBG width K=8 = 2.88 MHz)

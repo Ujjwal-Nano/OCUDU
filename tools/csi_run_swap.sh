@@ -214,8 +214,6 @@ else: print('WARNING: no IMSI users after filter; keeping original sessions', fi
     if [ -s "$D/$BASE.swap.jsonl" ]; then
       python3 "$REPO/tools/plot_outage.py" "$D/$BASE.swap.jsonl" \
               --outdir "$P" -o "${BASE}_outage.png" --min-users "${NUM_USERS:-3}" --label "$BASE" || true
-      python3 "$REPO/tools/compare_algorithms.py" "$D/$BASE.swap.jsonl" \
-              -o "$P/${BASE}_algocmp" --min-users "${NUM_USERS:-3}" --label "$BASE" --no-zoom || true
       python3 "$REPO/tools/plot_timing.py" "$D/$BASE.swap.jsonl" \
               -o "$P/${BASE}_timing" --label "$BASE" || true
 
@@ -242,6 +240,14 @@ else: print('WARNING: no IMSI users after filter; keeping original sessions', fi
               $SWAP_FILTERS \
               ${SESSIONS:+--sessions "$SESSIONS"} \
               ${SPEED:+--speed "$SPEED"} --label "$BASE" --note "$NOTE" || true
+    fi
+
+    # ---- (6) HEAVY: all-algorithm comparison — run LAST so the fast results
+    # (BLER, currency, outage) land first and are readable while this grinds the
+    # exhaustive_maxmin optimum on every slot. -> ${BASE}_algocmp.{png,pdf,txt,jsonl}
+    if [ -s "$D/$BASE.swap.jsonl" ]; then
+      python3 "$REPO/tools/compare_algorithms.py" "$D/$BASE.swap.jsonl" \
+              -o "$P/${BASE}_algocmp" --min-users "${NUM_USERS:-3}" --label "$BASE" --no-zoom || true
     fi
 
     cd "$REPO"
