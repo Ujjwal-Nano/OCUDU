@@ -1,0 +1,1 @@
+Full 30 minutes capture, with swap on/off, bler changes, sounding at 20ms, 40 slots for swap  bler evaluation and mcs at 8, and data rate at 0.4

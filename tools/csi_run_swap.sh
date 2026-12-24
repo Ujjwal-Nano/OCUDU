@@ -41,6 +41,13 @@ MCS=${MCS:-$(grep -oP '(fixed_dl_mcs|dl_mcs|mcs)\s*:\s*\K[0-9]+' "$GNB_YAML" 2>/
 N_PRB=${N_PRB:-104}                # sounded PRBs, for occupancy % in the new tools
 AMF_HOST=${AMF_HOST:-user@192.168.200.207}   # override per-call with --amf-host, or export AMF_HOST=
 
+# Ignore-policy filters for swap_bler.py (reconnection / stale / phase-trim guards).
+# Set once here; override per-call, e.g.  RECONNECT_GUARD=2 DROP_STALE=50 PHASE_TRIM=3 ./csi_run_swap.sh save ...
+RECONNECT_GUARD=${RECONNECT_GUARD:-2.0}   # drop N s after the connected-RNTI set changes (reconnect transient)
+DROP_STALE=${DROP_STALE:-50}              # drop periods where a user's CSI is frozen > N consecutive records
+PHASE_TRIM=${PHASE_TRIM:-3}               # drop the first N periods after each A/B (swap_enabled) toggle
+SWAP_FILTERS="--reconnect-guard $RECONNECT_GUARD --drop-stale $DROP_STALE --phase-trim $PHASE_TRIM"
+
 case "$1" in
   start)
     sudo rm -f "$RB" "$SW" "$GL" "$RM" 2>/dev/null || true
@@ -219,17 +226,20 @@ else: print('WARNING: no IMSI users after filter; keeping original sessions', fi
               -o "$P/${BASE}_currency.png" \
               --min-users "${NUM_USERS:-4}" --rus-per-user "$RUS_PER_USER" \
               --rbs-per-ru "$RBS_PER_RU" --n-prb "$N_PRB" ${MCS:+--mcs "$MCS"} \
+              $SWAP_FILTERS \
               ${SPEED:+--speed "$SPEED"} --label "$BASE" --note "$NOTE" || true
     fi
 
-    # ---- (5) NEW: measured DL BLER (dl_harq joined to swap by slot) ----
-    # per-user BLER, BLER-vs-served-power waterfall, and (single-policy) outage at
-    # fixed BLER / (rotation/A-B) measured weakest-user BLER per policy.
+    # ---- (5) measured first-tx DL BLER (dl_harq joined to swap by slot) ----
+    # first-tx (nof_retxs==0) + DTX-excluded (status) BLER vs WEAKEST-RBG gain,
+    # per-user + pooled (offset check), and weakest-RBG-gain outage CCDF / A-B
+    # measured weakest-user BLER. Ignore-policy via $SWAP_FILTERS (set above).
     if [ -s "$D/$BASE.dl_harq.jsonl" ] && [ -s "$D/$BASE.swap.jsonl" ]; then
       python3 "$REPO/tools/swap_bler.py" "$D/$BASE.dl_harq.jsonl" \
               --swap "$D/$BASE.swap.jsonl" -o "$P/${BASE}_bler.png" \
               --min-users "${NUM_USERS:-4}" --rus-per-user "$RUS_PER_USER" \
               --rbs-per-ru "$RBS_PER_RU" --n-prb "$N_PRB" ${MCS:+--mcs "$MCS"} \
+              $SWAP_FILTERS \
               ${SESSIONS:+--sessions "$SESSIONS"} \
               ${SPEED:+--speed "$SPEED"} --label "$BASE" --note "$NOTE" || true
     fi

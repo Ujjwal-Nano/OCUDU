@@ -64,10 +64,11 @@ except Exception:
     pass
 
 
-def load(path, min_users, rpu_arg):
+def load(path, min_users, rpu_arg, stale_n=0, guard_s=0.0, tmin=None, tmax=None):
     T = []; C = []; ASG = []; CONN = []; SWEN = []; POL = []
     U0 = None; R0 = None; rpu = rpu_arg; eps = None
     pols = {}
+    last = {}; t0 = None; prev = None; guard_until = -1.0   # reconnect-guard / stale state
     for ln in open(path):
         ln = ln.strip()
         if not ln.startswith("{"):
@@ -80,8 +81,30 @@ def load(path, min_users, rpu_arg):
         if rpu is None: rpu = d.get("rus_per_user")
         p = d.get("policy")
         if p is not None: pols[p] = pols.get(p, 0) + 1
+        # reconnect-guard: track the connected-RNTI set on EVERY record
+        _t = d.get("t")
+        if _t is not None and t0 is None: t0 = _t
+        _minute = (_t - t0) / 60000.0 if (_t is not None and t0 is not None) else None
+        _cur = frozenset(u["rnti"] for u in d.get("users", []) if u.get("rnti", 0) != 0)
+        if prev is not None and _cur != prev and _t is not None:
+            guard_until = _t + guard_s * 1000.0
+        prev = _cur
         us = [e for e in d.get("users", []) if e.get("rnti", 1) != 0 and e.get("csi")]
         if len(us) < min_users:
+            continue
+        # drop-stale (frozen CSI) + time window + reconnect-guard
+        _stale = False
+        for e in us:
+            _key = tuple(e["csi"]); _k0, _run = last.get(e["rnti"], (None, 0))
+            _run = _run + 1 if _key == _k0 else 1
+            last[e["rnti"]] = (_key, _run)
+            if stale_n and _run > stale_n: _stale = True
+        if _stale:
+            continue
+        if _minute is not None and ((tmin is not None and _minute < tmin) or
+                                    (tmax is not None and _minute > tmax)):
+            continue
+        if _t is not None and _t < guard_until:
             continue
         rlen = len(us[0]["csi"])
         if R0 is None: R0 = rlen
@@ -428,11 +451,18 @@ def main():
                     help="rotation run: split section [1] CSI-currency per applied policy")
     ap.add_argument("--phase-trim", type=int, default=0,
                     help="drop the first N periods after each policy change (re-convergence transient)")
+    ap.add_argument("--reconnect-guard", type=float, default=0.0, metavar="SEC",
+                    help="drop SEC seconds after every change of the connected-RNTI set")
+    ap.add_argument("--drop-stale", type=int, default=0, metavar="N",
+                    help="drop periods where a user's CSI is frozen > N consecutive records")
+    ap.add_argument("--tmin", type=float, default=None, help="window start, minutes since first record")
+    ap.add_argument("--tmax", type=float, default=None, help="window end, minutes since first record")
     ap.add_argument("--label", default=None)
     ap.add_argument("--note", default=None)
     a = ap.parse_args()
 
-    T, C, ASG, CONN, SWEN, meta = load(a.swaplog, a.min_users, a.rus_per_user)
+    T, C, ASG, CONN, SWEN, meta = load(a.swaplog, a.min_users, a.rus_per_user,
+                                       a.drop_stale, a.reconnect_guard, a.tmin, a.tmax)
     per = modal_period(T, CONN)
     U, rpu = meta["U"], meta["rpu"]
     taus = [float(x) for x in a.tau_list.split(",") if x.strip()]

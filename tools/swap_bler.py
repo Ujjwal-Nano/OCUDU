@@ -1,33 +1,44 @@
 #!/usr/bin/env python3
-"""swap_bler.py — measured DL BLER analysis for a swap run.
+"""swap_bler.py — measured first-transmission DL BLER for a swap run.
 
-Reads the per-TB DL HARQ-ACK log (dl_harq.jsonl: {slot, rnti, ack, tbs}) and,
-when given the per-RU scheduler log (swap.jsonl), joins them BY SLOT (shared gNB
-SFN clock, wraps at 20480; both logs are chronological so each is unwrapped in
-record order) to label every TB with its user and that period's served power and
-policy. Produces three panels + a .txt sidecar carrying the full run config
-(MCS, occupancy, swap period, policy, epsilon) so runs compare later.
+Reads the per-TB DL HARQ-ACK log (dl_harq.jsonl) and, with the per-RU scheduler
+log (swap.jsonl), joins them BY SLOT (shared gNB SFN clock, wraps at 20480; both
+logs are chronological so each is unwrapped in record order) to label every TB
+with its user, that user's WEAKEST allocated-RBG gain that period, and the policy.
 
-  Panel 1  Per-user measured DL BLER = count(ack==0)/count(all), per user + overall.
-  Panel 2  BLER vs served-power waterfall: every TB binned by its user's served
-           power that period; BLER per bin. Shows the operating point of the MCS
-           (if it bottoms out well above 0, the MCS is too aggressive).
-  Panel 3  - If the log holds MORE THAN ONE policy (rotation / A-B run):
-             measured weakest-user BLER per policy (incl. no-swap) -> the
-             swap-vs-no-swap reliability result, MEASURED on the air.
-           - Else (single policy): outage at fixed BLER target(s) -> for each
-             target, the served power it needs (from the waterfall) and the
-             fraction of periods the weakest user falls below it. Informational.
+METHODOLOGY (updated):
+  * First transmission only  -> keep nof_retxs == 0. Retransmission NACKs are a
+    different quantity (residual BLER) and 4x-inflate a naive count.
+  * DTX excluded from the ratio -> status==2 (UCI not decoded) is a feedback
+    miss, NOT a PDSCH decode failure. Counting it as NACK biases BLER pessimistic.
+  * Decode quantity = WEAKEST allocated-RBG gain, min(csi[ru] for ru in rus),
+    NOT aggregate served power. One TB is coded across the user's RBGs at one
+    MCS, so the worst RBG governs decoding (effective SINR -> its notch limit).
 
-BLER target(s) with --bler-targets. Reconnection periods (any user with no CSI)
-are excluded from the weakest-user distribution. Mirrors the other tools'
-conventions: writes a .txt sidecar + a vector PDF.
+BACKWARD COMPAT: old logs {slot,rnti,ack,tbs} have no nof_retxs/status. Then the
+tool cannot separate first-tx or DTX; it falls back to count(ack==0)/count(all)
+and prints a warning so the number is not mistaken for clean first-tx BLER.
+
+IGNORE-POLICY (identical to swap_currency.py / the CSI tools):
+  * off/phantom users (rnti==0 or no csi) dropped per period,
+  * periods with < min_users connected dropped entirely (reconnection guard),
+  * --phase-trim N drops TBs in the first N periods after each policy/swap_enabled
+    change (post-toggle re-convergence transient; same name/semantics as currency),
+  * weakest-user / outage stats use only fully-connected periods.
+
+  Panel 1  Per-user first-tx DL BLER (+ overall).
+  Panel 2  BLER vs weakest-RBG gain (pooled curve + thin per-user lines so a
+           per-phone horizontal offset is visible -> whether pooling is valid).
+  Panel 3  - multi-policy / swap toggling: weakest-user first-tx BLER per phase
+             (off vs swap) -> the measured A/B reliability result.
+           - single policy: weakest-RBG-gain outage CCDF with a decode-threshold
+             line -> the reliability twin of the Gamma_min fairness plot.
 
 Usage:
   swap_bler.py <dl_harq.jsonl> --swap <swap.jsonl> -o out.png
                [--sessions ue_sessions.json] [--mcs 10] [--rbs-per-ru 8]
-               [--n-prb 104] [--min-users 4] [--rus-per-user R]
-               [--bler-targets 0.35,0.30,0.25,0.10] [--mobile] [--speed V]
+               [--n-prb 104] [--min-users 4] [--rus-per-user R] [--phase-trim N]
+               [--bler-targets 0.10,0.01] [--mobile] [--speed V]
                [--label NAME] [--note "..."]
 """
 import argparse, json, os, sys
@@ -51,23 +62,50 @@ try:
 except Exception:
     pass
 
-
-def unwrap_stream(prev_uw, prev_slot, slot):
-    """Chronological SFN unwrap: add WRAP each time the slot counter drops."""
-    if prev_slot is None:
-        return slot
-    d = slot - prev_slot
-    if d < -WRAP // 2:
-        prev_uw += WRAP
-    return prev_uw + (slot - prev_slot) if prev_slot is not None else slot
+# gain grid (dB). weakest-RBG linear csi ~1e-3..4e-2 -> ~ -30..-14 dB.
+CEN_GRID = np.arange(-45, 0.0001, 1.0)
 
 
-def load_swap(path, min_users, rpu_arg):
-    """Return per-period unwrapped slot, served matrix, weakest flags, policy,
-    plus rnti->u map and meta."""
-    uw = []; served = []; pol = []; conn = []; T = []; swen = []
-    rnti2u = {}; U0 = None; R0 = None; rpu = rpu_arg; eps = None; pols = {}
-    prev_uw = 0; prev_slot = None
+CSI_FLOOR = 1e-7            # phantom-user CSI threshold (pipeline convention)
+DEFAULT_MIN_USERS = 4
+
+
+def add_filter_args(ap):
+    """Canonical ignore-policy flags — SAME spelling/semantics as the rest of the
+    pipeline (plot_outage / swap_currency), so a run can be filtered identically."""
+    ap.add_argument("--min-users", type=int, default=DEFAULT_MIN_USERS,
+                    help="keep periods with >= this many connected users "
+                         "(default %d; 0 = max seen)" % DEFAULT_MIN_USERS)
+    ap.add_argument("--reconnect-guard", type=float, default=0.0, metavar="SEC",
+                    help="drop SEC seconds after every change of the connected-RNTI set")
+    ap.add_argument("--drop-stale", type=int, default=0, metavar="N",
+                    help="drop periods where a user's CSI is frozen > N consecutive records")
+    ap.add_argument("--phase-trim", type=int, default=0, metavar="N",
+                    help="drop TBs in the first N periods after each policy/swap_enabled change")
+    ap.add_argument("--tmin", type=float, default=None, help="window start, minutes since first record")
+    ap.add_argument("--tmax", type=float, default=None, help="window end, minutes since first record")
+    return ap
+
+
+def filter_summary(meta):
+    f = meta.get("filters", {})
+    return ("filters: min_users=%s  reconnect_guard=%.1fs  drop_stale=%s  "
+            "tmin=%s  tmax=%s  csi_floor=%g"
+            % (f.get("min_users"), f.get("reconnect_guard_s", 0.0), f.get("drop_stale", 0),
+               f.get("tmin"), f.get("tmax"), f.get("csi_floor", CSI_FLOOR)))
+
+
+def load_swap(path, min_users=DEFAULT_MIN_USERS, stale_n=0, guard_s=0.0,
+              tmin=None, tmax=None, rpu_arg=None):
+    """Self-contained canonical loader + ignore-policy. Returns per-period:
+    unwrapped slot, served matrix, WEAKEST-RBG-gain matrix, policy, swap_enabled,
+    fully-connected flag, phase index; plus rnti->u map and meta. Filters match
+    the rest of the pipeline: phantom (rnti!=0 & max(csi)>CSI_FLOOR), reconnect
+    guard (drop guard_s s after the connected-RNTI set changes), drop-stale
+    (frozen CSI > stale_n records), time window, min_users."""
+    recs = []
+    pols = {}; eps = None; rpu = rpu_arg
+    last = {}; t0 = None; prev = None; guard_until = -1.0
     for ln in open(path):
         ln = ln.strip()
         if not ln.startswith("{"):
@@ -79,47 +117,91 @@ def load_swap(path, min_users, rpu_arg):
         if eps is None: eps = d.get("epsilon")
         if rpu is None: rpu = d.get("rus_per_user")
         p = d.get("policy")
-        if p is not None: pols[p] = pols.get(p, 0) + 1
-        us = [e for e in d.get("users", []) if e.get("rnti", 0) and e.get("csi")]
-        if len(us) < min_users:
-            continue
-        if R0 is None: R0 = len(us[0]["csi"])
-        U = len(us)
-        if U0 is None: U0 = U
-        if U < U0: continue
-        sv = np.zeros(U0); ok = True
-        for e in us:
-            u = e.get("u")
-            if u is None or u >= U0:
-                continue
+        if p is not None: pols[str(p)] = pols.get(str(p), 0) + 1
+        t = d.get("t")
+        if t is not None and t0 is None: t0 = t
+        minute = (t - t0) / 60000.0 if (t is not None and t0 is not None) else None
+        cur = frozenset(u["rnti"] for u in d.get("users", []) if u.get("rnti", 0) != 0)
+        if prev is not None and cur != prev and t is not None:
+            guard_until = t + guard_s * 1000.0
+        prev = cur
+        real = [u for u in d.get("users", [])
+                if u.get("rnti", 0) != 0 and max(u.get("csi", [0])) > CSI_FLOOR]
+        stale = False
+        for u in real:
+            key = tuple(u["csi"]); k0, run = last.get(u["rnti"], (None, 0))
+            run = run + 1 if key == k0 else 1
+            last[u["rnti"]] = (key, run)
+            if stale_n and run > stale_n: stale = True
+        ok = True
+        if minute is not None:
+            if tmin is not None and minute < tmin: ok = False
+            if tmax is not None and minute > tmax: ok = False
+        if t is not None and t < guard_until: ok = False
+        recs.append(dict(real=real, stale=stale, ok=ok,
+                         se=int(d.get("swap_enabled", 1)),
+                         pol=(None if p is None else str(p)),
+                         t=(float(t) if t is not None else None),
+                         slot=int(d.get("slot", 0))))
+    inwin = [r for r in recs if r["ok"]]
+    if not inwin:
+        sys.exit("swap_bler: no in-window records in %s" % path)
+    counts = {}
+    for r in inwin:
+        counts[len(r["real"])] = counts.get(len(r["real"]), 0) + 1
+    mu = min_users if min_users else max(counts, default=0)   # 0/None -> max seen
+    kept = [r for r in inwin if len(r["real"]) >= mu and not r["stale"]]
+    if not kept:
+        sys.exit("swap_bler: no usable >= %d-user records in %s" % (mu, path))
+    U = min(len(r["real"]) for r in kept)
+    R = max(len(u["csi"]) for r in kept for u in r["real"][:U])
+    if rpu in (None, 0): rpu = max(1, R // U)
+    n = len(kept)
+    served = np.zeros((n, U)); wrbg = np.zeros((n, U))
+    pol = []; swen = np.zeros(n, int); rnti2u = {}
+    uw = np.empty(n, dtype=np.int64); prev_uw = 0; prev_slot = None
+    T = []
+    for i, r in enumerate(kept):
+        for u, e in enumerate(r["real"][:U]):
+            csi = np.asarray(e["csi"], float)
+            rus = [rb for rb in (e.get("rus") or []) if 0 <= rb < len(csi)]
+            served[i, u] = e.get("served", float(sum(csi[rb] for rb in rus)) if rus else 0.0)
+            wrbg[i, u] = float(min(csi[rb] for rb in rus)) if rus else float(csi.min())
             rnti2u[int(e["rnti"])] = u
-            sv[u] = e.get("served", 0.0)
-        slot = int(d.get("slot", 0))
-        if prev_slot is not None and slot - prev_slot < -WRAP // 2:
-            prev_uw += WRAP
-        cur = prev_uw + slot
-        prev_slot = slot
-        uw.append(cur); served.append(sv); pol.append(p)
-        swen.append(int(d.get("swap_enabled", 1)))
-        conn.append(bool((sv > 1e-6).all()))
-        T.append(float(d.get("t", len(T))))
-    if not served:
-        sys.exit("swap_bler: no usable swap periods")
-    if rpu in (None, 0): rpu = max(1, R0 // U0)
-    T = np.array(T); dt = np.diff(T); good = dt[dt > 0]
-    per = float(np.median(good)) if len(good) else 20.0
-    meta = dict(U=U0, R=R0, rpu=int(rpu), epsilon=eps, policies=pols, per=per)
-    return (np.array(uw), np.array(served), np.array(pol, object),
-            np.array(swen), np.array(conn), rnti2u, meta)
+        pol.append(r["pol"]); swen[i] = r["se"]
+        s = r["slot"]
+        if prev_slot is not None and s - prev_slot < -WRAP // 2: prev_uw += WRAP
+        uw[i] = prev_uw + s; prev_slot = s
+        T.append(r["t"] if r["t"] is not None else i)
+    phase_idx = np.zeros(n, int); prev_ph = None; k = 0
+    for i in range(n):
+        ph = (pol[i], int(swen[i]))
+        if ph != prev_ph: k = 0; prev_ph = ph
+        else: k += 1
+        phase_idx[i] = k
+    conn = np.array([(served[i] > 1e-6).all() for i in range(n)])
+    T = np.array(T, float); dt = np.diff(T); goodp = dt[dt > 0]
+    per = float(np.median(goodp)) if len(goodp) else 20.0
+    meta = dict(U=U, R=R, rpu=int(rpu), epsilon=eps, policies=pols, per=per,
+                filters=dict(min_users=mu, reconnect_guard_s=guard_s, drop_stale=stale_n,
+                             tmin=tmin, tmax=tmax, csi_floor=CSI_FLOOR))
+    return (uw, served, wrbg, np.array(pol, object), swen, conn, phase_idx, rnti2u, meta)
 
 
-def analyse(dl_path, uw_sw, served, pol_sw, swen, rnti2u, U, grid):
-    """Stream dl_harq, join to swap period by slot, accumulate BLER stats."""
-    tot = np.zeros(U); nk = np.zeros(U)                 # per user
-    wtot = np.zeros(len(grid) - 1); wnk = np.zeros(len(grid) - 1)  # waterfall
-    ptot = {}; pnk = {}                                 # per policy (weakest user)
+def analyse(dl_path, uw_sw, served, wrbg, pol_sw, swen, rnti2u, U, grid,
+            phase_idx, trim=0):
+    """Stream dl_harq, join to the active swap period by slot, accumulate
+    FIRST-TX / DTX-excluded BLER stats keyed on weakest-RBG gain. TBs whose
+    joined period is within the first `trim` periods of a phase are dropped."""
+    nb = len(grid) - 1
+    tot = np.zeros(U); nk = np.zeros(U)                         # per user (first-tx)
+    wtot = np.zeros(nb); wnk = np.zeros(nb)                     # pooled gain->BLER
+    wtot_u = np.zeros((U, nb)); wnk_u = np.zeros((U, nb))       # per-user gain->BLER
+    ptot = {}; pnk = {}                                         # per phase (weakest user)
     overall_tot = overall_nk = 0
-    weak_of = served.argmin(axis=1)                     # weakest user per period
+    c_total = c_firsttx = c_retx = c_dtx = c_trans = c_nojoin = 0
+    has_newschema = False
+    weak_of = served.argmin(axis=1)                            # weakest user (by served/Gamma_min)
     j = 0; P = len(uw_sw)
     prev_uw = 0; prev_slot = None
     for ln in open(dl_path):
@@ -133,31 +215,77 @@ def analyse(dl_path, uw_sw, served, pol_sw, swen, rnti2u, U, grid):
         r = d.get("rnti"); ack = d.get("ack")
         if r is None or ack is None:
             continue
+        c_total += 1
+        nr = d.get("nof_retxs"); st = d.get("status")
+        if nr is not None or st is not None:
+            has_newschema = True
+        # first-tx filter (only when the field exists)
+        if nr is not None and nr != 0:
+            c_retx += 1
+            continue
+        c_firsttx += 1
+        # DTX handling
+        if st is not None:
+            if st == 2:
+                c_dtx += 1
+                continue
+            nack = (st == 0)
+        else:
+            nack = (ack == 0)      # old-schema fallback
         u = rnti2u.get(int(r))
         if u is None:
+            c_nojoin += 1
             continue
         slot = int(d.get("slot", 0))
         if prev_slot is not None and slot - prev_slot < -WRAP // 2:
             prev_uw += WRAP
         cur = prev_uw + slot
         prev_slot = slot
-        # advance swap pointer to the period active at/just before this TB
         while j + 1 < P and uw_sw[j + 1] <= cur:
             j += 1
-        nack = (ack == 0)
+        if phase_idx[j] < trim:          # post-toggle re-convergence transient
+            c_trans += 1
+            continue
         overall_tot += 1; overall_nk += nack
         tot[u] += 1; nk[u] += nack
-        sv = served[j, u]
-        if sv > 1e-6:
-            b = np.digitize(10 * np.log10(sv), grid) - 1
-            if 0 <= b < len(wtot):
+        g = wrbg[j, u]
+        if g > 1e-9:
+            b = int(np.digitize(10 * np.log10(g), grid) - 1)
+            if 0 <= b < nb:
                 wtot[b] += 1; wnk[b] += nack
+                wtot_u[u, b] += 1; wnk_u[u, b] += nack
         if u == weak_of[j]:
             ph = (pol_sw[j] or "?") if swen[j] else "off"
             ptot[ph] = ptot.get(ph, 0) + 1
             pnk[ph] = pnk.get(ph, 0) + nack
-    return dict(tot=tot, nk=nk, wtot=wtot, wnk=wnk, ptot=ptot, pnk=pnk,
-               overall=(overall_nk / max(overall_tot, 1), overall_tot))
+    counts = dict(total=c_total, firsttx=c_firsttx, retx=c_retx, dtx=c_dtx,
+                  trans=c_trans, nojoin=c_nojoin, newschema=has_newschema)
+    return dict(tot=tot, nk=nk, wtot=wtot, wnk=wnk, wtot_u=wtot_u, wnk_u=wnk_u,
+                ptot=ptot, pnk=pnk, counts=counts,
+                overall=(overall_nk / max(overall_tot, 1), overall_tot))
+
+
+def gain_threshold(grid, wtot, wnk, target, min_n=30):
+    """Invert the pooled (isotonic-decreasing) gain->BLER curve: the weakest-RBG
+    gain (dB) at which BLER crosses `target`."""
+    cen = 0.5 * (grid[:-1] + grid[1:])
+    m = wtot >= min_n
+    if m.sum() < 3:
+        return None
+    x = cen[m]; y = wnk[m] / wtot[m]
+    # PAVA isotonic-decreasing in gain
+    yy = y[::-1].copy(); w = np.ones_like(yy); i = 0
+    while i < len(yy) - 1:
+        if yy[i] > yy[i + 1]:
+            nv = (yy[i] * w[i] + yy[i + 1] * w[i + 1]) / (w[i] + w[i + 1])
+            yy[i] = yy[i + 1] = nv; w[i] = w[i + 1] = w[i] + w[i + 1]; i = max(i - 1, 0)
+        else:
+            i += 1
+    ym = yy[::-1]
+    if target < ym.min() or target > ym.max():
+        return None
+    order = np.argsort(ym)
+    return float(np.interp(target, ym[order], x[order]))
 
 
 def user_labels(U, rnti2u, sessions_path):
@@ -197,7 +325,8 @@ def build_config(meta, cfg):
                 n_prb=cfg.get("n_prb"), occupancy_pct=occ,
                 swap_period_ms=meta["per"], policy=polstr, epsilon=meta["epsilon"],
                 mobility=("mobile" if cfg.get("mobile") else "static"),
-                speed=cfg.get("speed"))
+                speed=cfg.get("speed"),
+                filters=filter_summary(meta))
 
 
 def config_lines(cf):
@@ -208,126 +337,128 @@ def config_lines(cf):
            v(cf["rbs_per_ru"]), v(cf["n_prb"]), v(cf["occupancy_pct"], "%.0f%%")),
         "swap_period=%.0f ms  policy(count)=%s  epsilon=%s  mobility=%s  speed=%s"
         % (cf["swap_period_ms"], cf["policy"], v(cf["epsilon"]), cf["mobility"], v(cf["speed"])),
+        cf.get("filters", ""),
     ]
 
 
-def outage_at_bler(grid, wtot, wnk, weak_served_db, targets):
-    """Invert the waterfall (monotone) -> required power per target; outage =
-    P(weakest served < required)."""
-    cen = 0.5 * (grid[:-1] + grid[1:])
-    m = wtot >= 30
-    if m.sum() < 3:
-        return []
-    x = cen[m]; y = wnk[m] / wtot[m]
-    # isotonic-decreasing (PAVA) so the inversion is clean
-    yy = y[::-1].copy(); w = np.ones_like(yy); i = 0
-    while i < len(yy) - 1:
-        if yy[i] > yy[i + 1]:
-            nv = (yy[i] * w[i] + yy[i + 1] * w[i + 1]) / (w[i] + w[i + 1])
-            yy[i] = yy[i + 1] = nv; w[i] = w[i + 1] = w[i] + w[i + 1]; i = max(i - 1, 0)
-        else:
-            i += 1
-    ym = yy[::-1]
-    order = np.argsort(ym)
-    out = []
-    lo = ym.min()
-    for T in targets:
-        if T < lo:
-            out.append((T, None, None)); continue
-        gth = float(np.interp(T, ym[order], x[order]))
-        oo = float((weak_served_db < gth).mean())
-        out.append((T, gth, oo))
-    return out, float(lo)
+def ccdf(x):
+    xs = np.sort(np.asarray(x, float))
+    y = 1.0 - np.arange(len(xs)) / max(len(xs), 1)   # P(X > xs)  (so P(X<=) complement)
+    return xs, y
 
 
-def write_sidecar(path, cf, res, lab, U, oab):
+def write_sidecar(path, cf, res, lab, U, thr, grid):
+    c = res["counts"]
     L = ["swap_bler — %s" % (cf["label"] or os.path.basename(path))]
     if cf["note"]: L.append("note: %s" % cf["note"])
     L.append("")
     L.append("## config (for cross-run comparison)")
     L += ["  " + s for s in config_lines(cf)]
     L.append("")
-    L.append("## [1] per-user measured DL BLER")
+    L.append("## [0] TB accounting")
+    if not c["newschema"]:
+        L.append("  WARNING: old-schema log (no nof_retxs/status) — cannot separate")
+        L.append("           first-tx or DTX. Numbers below are count(ack==0)/count(all).")
+    L.append("  %d TBs total | %d first-tx | %d retx (excl) | %d DTX (excl) | %d transient (excl) | %d unjoined"
+             % (c["total"], c["firsttx"], c["retx"], c["dtx"], c["trans"], c["nojoin"]))
+    L.append("")
+    L.append("## [1] per-user first-tx DL BLER")
     ov, ovn = res["overall"]
-    L.append("  overall BLER = %.1f%%  (%d TBs)" % (100 * ov, ovn))
+    L.append("  overall BLER = %.2f%%  (%d first-tx TBs)" % (100 * ov, ovn))
     for u in range(U):
         t = res["tot"][u]
         if t:
-            L.append("  %-8s BLER = %5.1f%%  (%d TBs)" % (lab[u], 100 * res["nk"][u] / t, int(t)))
+            L.append("  %-8s BLER = %6.2f%%  (%d TBs)" % (lab[u], 100 * res["nk"][u] / t, int(t)))
     L.append("")
-    L.append("## [2] BLER vs served power (waterfall, bins with >=30 TBs)")
-    cen = 0.5 * (CEN_GRID[:-1] + CEN_GRID[1:])
+    L.append("## [2] first-tx BLER vs weakest-RBG gain (pooled, bins >=30 TBs)")
+    cen = 0.5 * (grid[:-1] + grid[1:])
     for b in range(len(res["wtot"])):
         if res["wtot"][b] >= 30:
-            L.append("  %6.1f dB : BLER %5.1f%%  (%d TBs)"
+            L.append("  %6.1f dB : BLER %6.2f%%  (%d TBs)"
                      % (cen[b], 100 * res["wnk"][b] / res["wtot"][b], int(res["wtot"][b])))
     L.append("")
     if len(res["ptot"]) > 1:
-        L.append("## [3] measured WEAKEST-USER BLER per phase (off vs swap / rotation)")
+        L.append("## [3] measured WEAKEST-USER first-tx BLER per phase (off vs swap)")
         for pl in sorted(res["ptot"]):
             t = res["ptot"][pl]
-            L.append("  %-8s weakest-user BLER = %5.1f%%  (%d TBs)"
+            L.append("  %-8s weakest-user BLER = %6.2f%%  (%d TBs)"
                      % (pl, 100 * res["pnk"][pl] / max(t, 1), t))
-    elif oab:
-        rows, lo = oab
-        L.append("## [3] outage at fixed BLER target (single-policy; informational)")
-        L.append("  (MCS waterfall bottoms at ~%.0f%% BLER — targets below that unreachable)" % (100 * lo))
-        L.append("  %-10s %-16s %-s" % ("BLER tgt", "req power (dB)", "weakest-user outage"))
-        for T, gth, oo in rows:
-            if gth is None:
-                L.append("  %-10s %-16s %s" % ("%.0f%%" % (100 * T), "unreachable", "-"))
-            else:
-                L.append("  %-10s %-16.2f %.1f%%" % ("%.0f%%" % (100 * T), gth, 100 * oo))
+    else:
+        L.append("## [3] weakest-RBG-gain decode threshold (single policy)")
+        if thr:
+            for tgt, g in thr:
+                L.append("  BLER=%4.1f%% at weakest-RBG gain = %.2f dB" % (100 * tgt, g)
+                         if g is not None else
+                         "  BLER=%4.1f%% : outside measured gain range" % (100 * tgt))
+        else:
+            L.append("  (insufficient data to invert the gain->BLER curve)")
     txt = "\n".join(L) + "\n"
     open(path, "w").write(txt)
     return txt
 
 
-CEN_GRID = np.arange(-40, 2.0001, 1.0)
-
-
-def make_figure(out, cf, res, lab, U, oab):
+def make_figure(out, cf, res, lab, U, thr, grid, wrbg, conn, swen, pol_sw):
+    cen = 0.5 * (grid[:-1] + grid[1:])
     with plt.rc_context(RC):
         fig, ax = plt.subplots(1, 3, figsize=(13.5, 4.6))
+
+        # (1) per-user first-tx BLER
         a = ax[0]
         us = [u for u in range(U) if res["tot"][u] > 0]
         bl = [100 * res["nk"][u] / res["tot"][u] for u in us]
         a.bar(range(len(us)), bl, color="tab:blue")
         for i, b in enumerate(bl):
-            a.text(i, b + 0.5, "%.1f" % b, ha="center", fontsize=8)
+            a.text(i, b + 0.3, "%.1f" % b, ha="center", fontsize=8)
         a.axhline(100 * res["overall"][0], ls="--", color="0.3",
-                  label="overall %.1f%%" % (100 * res["overall"][0]))
+                  label="overall %.2f%%" % (100 * res["overall"][0]))
         a.set_xticks(range(len(us))); a.set_xticklabels([lab[u] for u in us])
-        a.set_ylabel("DL BLER (%)"); a.set_title("(1) Per-user measured BLER"); a.legend()
+        a.set_ylabel("first-tx DL BLER (%)")
+        a.set_title("(1) Per-user first-tx BLER"); a.legend()
 
+        # (2) BLER vs weakest-RBG gain: pooled + thin per-user (offset check)
         a = ax[1]
-        cen = 0.5 * (CEN_GRID[:-1] + CEN_GRID[1:])
+        for u in range(U):
+            mu = res["wtot_u"][u] >= 20
+            if mu.sum() >= 2:
+                a.plot(cen[mu], 100 * res["wnk_u"][u][mu] / res["wtot_u"][u][mu],
+                       "-", lw=0.8, alpha=0.6, label=lab[u])
         m = res["wtot"] >= 30
-        a.plot(cen[m], 100 * res["wnk"][m] / res["wtot"][m], "o-")
-        a.set_xlabel(r"served power $\Gamma$ (dB)")
-        a.set_ylabel("DL BLER (%)"); a.set_title("(2) BLER vs served power")
+        if m.sum() >= 2:
+            a.plot(cen[m], 100 * res["wnk"][m] / res["wtot"][m], "o-",
+                   color="k", lw=1.8, label="pooled")
+        a.set_xlabel("weakest-RBG gain (dB)")
+        a.set_ylabel("first-tx DL BLER (%)")
+        a.set_title("(2) BLER vs weakest-RBG gain")
+        a.legend(fontsize=7)
 
+        # (3) A/B per phase, or outage CCDF with decode threshold
         a = ax[2]
         if len(res["ptot"]) > 1:
             pls = sorted(res["ptot"])
             bl = [100 * res["pnk"][p] / max(res["ptot"][p], 1) for p in pls]
             a.bar(range(len(pls)), bl, color="tab:green")
             for i, b in enumerate(bl):
-                a.text(i, b + 0.5, "%.1f" % b, ha="center", fontsize=8)
+                a.text(i, b + 0.3, "%.1f" % b, ha="center", fontsize=8)
             a.set_xticks(range(len(pls))); a.set_xticklabels(pls, rotation=20)
-            a.set_ylabel("weakest-user BLER (%)")
+            a.set_ylabel("weakest-user first-tx BLER (%)")
             a.set_title("(3) Weakest-user BLER per phase")
-        elif oab:
-            rows, lo = oab
-            xs = [100 * T for T, g, o in rows if g is not None]
-            ys = [100 * o for T, g, o in rows if g is not None]
-            a.plot(xs, ys, "s-")
-            a.set_xlabel("BLER target (%)"); a.set_ylabel("weakest-user outage (%)")
-            a.set_title("(3) Outage at fixed BLER")
         else:
-            a.text(0.5, 0.5, "no swap log\n(join unavailable)", ha="center", va="center")
+            # bottleneck weakest-RBG gain per period (fully-connected only)
+            bott = db(wrbg[conn].min(axis=1)) if conn.any() else db(wrbg.min(axis=1))
+            xs, yy = ccdf(bott)
+            a.plot(xs, 100 * yy, "-", color="tab:blue", label="weakest-RBG gain")
+            if thr:
+                for tgt, g in thr:
+                    if g is not None:
+                        a.axvline(g, ls="--", color="tab:red",
+                                  label="decode thr @%.0f%% BLER" % (100 * tgt))
+                        break
+            a.set_xlabel("weakest-RBG gain (dB)")
+            a.set_ylabel("P(gain > x)  (%)")
+            a.set_title("(3) Weakest-RBG-gain CCDF")
+            a.legend(fontsize=7)
 
-        title = "Measured DL BLER"
+        title = "Measured first-tx DL BLER"
         if cf["label"]: title += "  —  %s" % cf["label"]
         fig.suptitle(title, fontsize=12, y=0.99)
         fig.text(0.5, 0.005, "   |   ".join(config_lines(cf)), ha="center",
@@ -341,37 +472,39 @@ def make_figure(out, cf, res, lab, U, oab):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dl_harq")
-    ap.add_argument("--swap", required=True, help="swap.jsonl (for rnti->user + served + policy join)")
+    ap.add_argument("--swap", required=True, help="swap.jsonl (rnti->user + weakest-RBG + policy)")
     ap.add_argument("-o", "--out", default="swap_bler.png")
     ap.add_argument("--sessions", default=None)
     ap.add_argument("--mcs", default=None)
     ap.add_argument("--rbs-per-ru", type=int, default=None)
     ap.add_argument("--n-prb", type=int, default=104)
-    ap.add_argument("--min-users", type=int, default=4)
     ap.add_argument("--rus-per-user", type=int, default=None)
-    ap.add_argument("--bler-targets", default="0.35,0.30,0.25,0.10")
+    ap.add_argument("--bler-targets", default="0.10,0.01")
     ap.add_argument("--mobile", action="store_true")
     ap.add_argument("--speed", default=None)
     ap.add_argument("--label", default=None)
     ap.add_argument("--note", default=None)
-    a = ap.parse_args()
+    add_filter_args(ap)               # ignore-policy flags (min-users,
+    a = ap.parse_args()               # reconnect-guard, drop-stale, phase-trim, tmin/tmax)
 
-    uw_sw, served, pol_sw, swen, conn, rnti2u, meta = load_swap(a.swap, a.min_users, a.rus_per_user)
+    (uw_sw, served, wrbg, pol_sw, swen, conn, phase_idx, rnti2u, meta) = load_swap(
+        a.swap, min_users=a.min_users, stale_n=a.drop_stale, guard_s=a.reconnect_guard,
+        tmin=a.tmin, tmax=a.tmax, rpu_arg=a.rus_per_user)
     U = meta["U"]
-    res = analyse(a.dl_harq, uw_sw, served, pol_sw, swen, rnti2u, U, CEN_GRID)
+    res = analyse(a.dl_harq, uw_sw, served, wrbg, pol_sw, swen, rnti2u, U, CEN_GRID,
+                  phase_idx, a.phase_trim)
     lab = user_labels(U, rnti2u, a.sessions)
-    weak_db = db(served[conn].min(axis=1)) if conn.any() else db(served.min(axis=1))
     targets = [float(x) for x in a.bler_targets.split(",") if x.strip()]
-    oab = outage_at_bler(CEN_GRID, res["wtot"], res["wnk"], weak_db, targets) \
+    thr = [(t, gain_threshold(CEN_GRID, res["wtot"], res["wnk"], t)) for t in targets] \
         if len(res["ptot"]) <= 1 else None
 
     cf = build_config(meta, dict(
         label=a.label or os.path.basename(a.dl_harq), note=a.note, mcs=a.mcs,
         rbs_per_ru=a.rbs_per_ru, n_prb=a.n_prb, mobile=a.mobile, speed=a.speed))
     side = os.path.splitext(a.out)[0] + ".txt"
-    txt = write_sidecar(side, cf, res, lab, U, oab)
+    txt = write_sidecar(side, cf, res, lab, U, thr, CEN_GRID)
     sys.stdout.write(txt)
-    make_figure(a.out, cf, res, lab, U, oab)
+    make_figure(a.out, cf, res, lab, U, thr, CEN_GRID, wrbg, conn, swen, pol_sw)
     print("wrote %s , %s and %s" % (a.out, os.path.splitext(a.out)[0] + ".pdf", side))
 
 

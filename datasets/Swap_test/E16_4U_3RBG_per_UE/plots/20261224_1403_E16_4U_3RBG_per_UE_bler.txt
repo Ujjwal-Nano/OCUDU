@@ -1,0 +1,58 @@
+swap_bler — 20261224_1403_E16_4U_3RBG_per_UE
+note: Full 30 minutes capture, with swap on/off, bler changes, sounding at 20ms, 40 slots for swap  bler evaluation and mcs at 8, and data rate at 0.4
+
+## config (for cross-run comparison)
+  MCS=8  users=4  RBGs=12  rus_per_user=3  rbs_per_ru=8  N_PRB=104  occupancy=92%
+  swap_period=24 ms  policy(count)=wrf:80561  epsilon=1  mobility=static  speed=n/a
+  filters: min_users=4  reconnect_guard=2.0s  drop_stale=50  tmin=None  tmax=None  csi_floor=1e-07
+
+## [0] TB accounting
+  2583306 TBs total | 2442809 first-tx | 140497 retx (excl) | 61867 DTX (excl) | 54272 transient (excl) | 0 unjoined
+
+## [1] per-user first-tx DL BLER
+  overall BLER = 0.75%  (2326670 first-tx TBs)
+  u0       BLER =   0.76%  (618503 TBs)
+  u1       BLER =   0.74%  (619576 TBs)
+  u2       BLER =   0.74%  (648150 TBs)
+  u3       BLER =   0.79%  (440441 TBs)
+
+## [2] first-tx BLER vs weakest-RBG gain (pooled, bins >=30 TBs)
+   -34.5 dB : BLER   0.47%  (213 TBs)
+   -33.5 dB : BLER   0.55%  (1651 TBs)
+   -32.5 dB : BLER   0.69%  (7587 TBs)
+   -31.5 dB : BLER   0.89%  (16606 TBs)
+   -30.5 dB : BLER   0.75%  (21759 TBs)
+   -29.5 dB : BLER   0.78%  (20527 TBs)
+   -28.5 dB : BLER   0.85%  (21754 TBs)
+   -27.5 dB : BLER   0.79%  (24050 TBs)
+   -26.5 dB : BLER   0.73%  (28210 TBs)
+   -25.5 dB : BLER   0.73%  (38126 TBs)
+   -24.5 dB : BLER   0.66%  (188390 TBs)
+   -23.5 dB : BLER   0.82%  (56507 TBs)
+   -22.5 dB : BLER   0.73%  (63816 TBs)
+   -21.5 dB : BLER   0.74%  (80311 TBs)
+   -20.5 dB : BLER   0.77%  (128999 TBs)
+   -19.5 dB : BLER   0.79%  (239006 TBs)
+   -18.5 dB : BLER   0.78%  (311286 TBs)
+   -17.5 dB : BLER   0.76%  (320303 TBs)
+   -16.5 dB : BLER   0.74%  (338643 TBs)
+   -15.5 dB : BLER   0.78%  (143106 TBs)
+   -14.5 dB : BLER   0.85%  (57880 TBs)
+   -13.5 dB : BLER   0.67%  (174207 TBs)
+   -12.5 dB : BLER   0.91%  (15129 TBs)
+   -11.5 dB : BLER   0.65%  (7221 TBs)
+   -10.5 dB : BLER   0.42%  (3301 TBs)
+    -9.5 dB : BLER   0.32%  (3102 TBs)
+    -8.5 dB : BLER   0.60%  (2331 TBs)
+    -7.5 dB : BLER   0.86%  (1987 TBs)
+    -6.5 dB : BLER   0.51%  (1963 TBs)
+    -5.5 dB : BLER   0.70%  (1999 TBs)
+    -4.5 dB : BLER   0.63%  (1575 TBs)
+    -3.5 dB : BLER   0.72%  (1668 TBs)
+    -2.5 dB : BLER   0.90%  (1227 TBs)
+    -1.5 dB : BLER   0.41%  (723 TBs)
+    -0.5 dB : BLER   1.13%  (532 TBs)
+
+## [3] measured WEAKEST-USER first-tx BLER per phase (off vs swap)
+  off      weakest-user BLER =   0.71%  (374997 TBs)
+  wrf      weakest-user BLER =   0.76%  (228919 TBs)
