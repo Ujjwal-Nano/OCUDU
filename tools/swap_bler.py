@@ -2,9 +2,13 @@
 """swap_bler.py — measured first-transmission DL BLER for a swap run.
 
 Reads the per-TB DL HARQ-ACK log (dl_harq.jsonl) and, with the per-RU scheduler
-log (swap.jsonl), joins them BY SLOT (shared gNB SFN clock, wraps at 20480; both
-logs are chronological so each is unwrapped in record order) to label every TB
-with its user, that user's WEAKEST allocated-RBG gain that period, and the policy.
+log (swap.jsonl), joins them BY WALL-CLOCK t (epoch-ms), NOT by slot, to label
+every TB with its user, that user's WEAKEST allocated-RBG gain that period, and
+the policy. The DL HARQ slot stream is non-monotonic at SFN-wrap boundaries
+(out-of-order per-UE ACKs around the 20480 wrap), so an independent per-log slot
+unwrap desynchronises the two logs by one wrap (~10 s) and silently reverses the
+A/B sign. Wall-clock t is monotonic and shared, so it joins robustly. (Slot is
+still used, policy-independently, for the full-band channel-match cross-check.)
 
 METHODOLOGY (updated):
   * First transmission only  -> keep nof_retxs == 0. Retransmission NACKs are a
@@ -159,10 +163,10 @@ def load_swap(path, min_users=DEFAULT_MIN_USERS, stale_n=0, guard_s=0.0,
     n = len(kept)
     served = np.zeros((n, U)); wrbg = np.zeros((n, U))
     fbw = np.full((n, U), np.nan); fbmean = np.full((n, U), np.nan)  # full-band (policy-indep)
-    pol = []; swen = np.zeros(n, int); rnti2u = {}
-    uw = np.empty(n, dtype=np.int64); prev_uw = 0; prev_slot = None
+    pol = []; swen = np.zeros(n, int); rnti2u = {}; per_r2u = []
     T = []
     for i, r in enumerate(kept):
+        r2u = {}
         for u, e in enumerate(r["real"][:U]):
             csi = np.asarray(e["csi"], float)
             rus = [rb for rb in (e.get("rus") or []) if 0 <= rb < len(csi)]
@@ -172,11 +176,10 @@ def load_swap(path, min_users=DEFAULT_MIN_USERS, stale_n=0, guard_s=0.0,
             if val.size:
                 fbw[i, u] = float(val.min()); fbmean[i, u] = float(val.mean())
             rnti2u[int(e["rnti"])] = u
+            r2u[int(e["rnti"])] = u          # period-local map (robust to RNTI reuse at reconnection)
+        per_r2u.append(r2u)
         pol.append(r["pol"]); swen[i] = r["se"]
-        s = r["slot"]
-        if prev_slot is not None and s - prev_slot < -WRAP // 2: prev_uw += WRAP
-        uw[i] = prev_uw + s; prev_slot = s
-        T.append(r["t"] if r["t"] is not None else i)
+        T.append(r["t"] if r["t"] is not None else float(i))
     phase_idx = np.zeros(n, int); prev_ph = None; k = 0
     for i in range(n):
         ph = (pol[i], int(swen[i]))
@@ -189,21 +192,24 @@ def load_swap(path, min_users=DEFAULT_MIN_USERS, stale_n=0, guard_s=0.0,
     meta = dict(U=U, R=R, rpu=int(rpu), epsilon=eps, policies=pols, per=per,
                 filters=dict(min_users=mu, reconnect_guard_s=guard_s, drop_stale=stale_n,
                              tmin=tmin, tmax=tmax, csi_floor=CSI_FLOOR))
-    return (uw, served, wrbg, np.array(pol, object), swen, conn, phase_idx, rnti2u,
-            fbw, fbmean, meta)
+    return (T, served, wrbg, np.array(pol, object), swen, conn, phase_idx, rnti2u,
+            per_r2u, fbw, fbmean, meta)
 
 
-def channel_match(fbw, fbmean, swen, conn, phase_idx, trim, U):
-    """CROSS-CHECK: did each user see the SAME channel in OFF and WRF phases?
+def channel_match(fbw, fbmean, wrbg, swen, conn, phase_idx, trim, U):
+    """CROSS-CHECK: did each user see the SAME channel in OFF and WRF phases, and
+    where did the swap PLACE it?
 
-    Uses the full-band per-user CSI from the swap log (ALL RUs, policy-independent)
-    split by the exact A/B phase of each slot. If a user's channel distribution
-    matches across phases, a per-user OFF-vs-WRF BLER gap is a POLICY effect; if it
-    differs, the two phases saw different channels and the BLER gap is a confound.
+    [4] uses the full-band per-user CSI (ALL RUs, policy-INDEPENDENT) split by the
+    exact A/B phase of each slot: if a user's channel matches across phases, a BLER
+    gap is a POLICY effect, not a channel confound.
+    [5] uses the ALLOCATED weakest RBG (min over the user's served RUs = the swap's
+    CHOICE, on decision-time CSI, policy-DEPENDENT): contrast with [4] to see whether
+    a decision-time placement gain survived to transmission (CSI staleness) or not.
 
       mean  = full-band average gain (overall channel level)
       wP10/P5/P1 = low tail of the per-slot weakest RBG (the decode-relevant notch)
-      KS = max CDF gap between the two phases' weakest-RBG distributions (0 = identical)
+      KS = max CDF gap between the two phases' distributions (0 = identical)
     """
     keep = conn & (phase_idx >= trim)
     off = keep & (swen == 0); on = keep & (swen == 1)
@@ -230,15 +236,23 @@ def channel_match(fbw, fbmean, swen, conn, phase_idx, trim, U):
     for u in range(U):
         o, w = q(fbw[off, u]), q(fbw[on, u])
         om, wm = q(fbmean[off, u]), q(fbmean[on, u])
-        rows.append(dict(u=u, off=o, wrf=w, offm=om, wrfm=wm, ks=ks(o, w)))
+        ao, aw = q(wrbg[off, u]), q(wrbg[on, u])      # allocated weakest = swap's choice
+        rows.append(dict(u=u, off=o, wrf=w, offm=om, wrfm=wm, ks=ks(o, w),
+                         aoff=ao, awrf=aw, aks=ks(ao, aw)))
     return dict(rows=rows, n_off=int(off.sum()), n_on=int(on.sum()))
 
 
-def analyse(dl_path, uw_sw, served, wrbg, pol_sw, swen, rnti2u, U, grid,
+def analyse(dl_path, T_sw, served, wrbg, pol_sw, swen, per_r2u, U, grid,
             phase_idx, trim=0):
-    """Stream dl_harq, join to the active swap period by slot, accumulate
-    FIRST-TX / DTX-excluded BLER stats keyed on weakest-RBG gain. TBs whose
-    joined period is within the first `trim` periods of a phase are dropped."""
+    """Stream dl_harq, join to the active swap period by WALL-CLOCK t, accumulate
+    FIRST-TX / DTX-excluded BLER stats keyed on weakest-RBG gain.
+
+    NB: join is by epoch-ms t, NOT by slot. The DL HARQ slot stream is non-monotonic
+    at SFN wrap boundaries (out-of-order per-UE ACKs), so an independent slot-unwrap
+    here desynchronises from the swap-log clock by a full wrap and scrambles the A/B
+    phase labels. t is a shared clock and is robust. User is resolved per-period
+    (per_r2u) so RNTI reuse across a reconnection cannot cross-wire users. TBs within
+    the first `trim` periods of a phase are dropped."""
     nb = len(grid) - 1
     tot = np.zeros(U); nk = np.zeros(U)                         # per user (first-tx)
     wtot = np.zeros(nb); wnk = np.zeros(nb)                     # pooled gain->BLER
@@ -250,8 +264,7 @@ def analyse(dl_path, uw_sw, served, wrbg, pol_sw, swen, rnti2u, U, grid,
     c_total = c_firsttx = c_retx = c_dtx = c_trans = c_nojoin = 0
     has_newschema = False
     weak_of = served.argmin(axis=1)                            # weakest user (by served/Gamma_min)
-    j = 0; P = len(uw_sw)
-    prev_uw = 0; prev_slot = None
+    j = 0; P = len(T_sw)
     for ln in open(dl_path):
         ln = ln.strip()
         if not ln.startswith("{"):
@@ -260,8 +273,8 @@ def analyse(dl_path, uw_sw, served, wrbg, pol_sw, swen, rnti2u, U, grid,
             d = json.loads(ln)
         except json.JSONDecodeError:
             continue
-        r = d.get("rnti"); ack = d.get("ack")
-        if r is None or ack is None:
+        r = d.get("rnti"); ack = d.get("ack"); tb_t = d.get("t")
+        if r is None or ack is None or tb_t is None:
             continue
         c_total += 1
         nr = d.get("nof_retxs"); st = d.get("status")
@@ -280,17 +293,14 @@ def analyse(dl_path, uw_sw, served, wrbg, pol_sw, swen, rnti2u, U, grid,
             nack = (st == 0)
         else:
             nack = (ack == 0)      # old-schema fallback
-        u = rnti2u.get(int(r))
+        # JOIN by wall-clock t (robust to the non-monotonic DL slot stream at SFN wraps)
+        tb_t = float(tb_t)
+        while j + 1 < P and T_sw[j + 1] <= tb_t:
+            j += 1
+        u = per_r2u[j].get(int(r))       # period-local rnti->u (robust to RNTI reuse)
         if u is None:
             c_nojoin += 1
             continue
-        slot = int(d.get("slot", 0))
-        if prev_slot is not None and slot - prev_slot < -WRAP // 2:
-            prev_uw += WRAP
-        cur = prev_uw + slot
-        prev_slot = slot
-        while j + 1 < P and uw_sw[j + 1] <= cur:
-            j += 1
         if phase_idx[j] < trim:          # post-toggle re-convergence transient
             c_trans += 1
             continue
@@ -456,6 +466,20 @@ def write_sidecar(path, cf, res, lab, U, thr, grid):
                             wm["mean"], w["p10"], w["p5"], w["p1"],
                             om["mean"] - wm["mean"], r["ks"]))
         L.append("")
+        L.append("## [5] allocated weakest-RBG — the swap's CHOICE vs the fixed partition, OFF vs WRF")
+        L.append("  OFF=fixed partition's worst allocated RBG; WRF=swap's worst allocated RBG (dB).")
+        L.append("  Δmean = OFF - WRF (negative = WRF allocates a better worst RBG, as the swap intends).")
+        L.append("  With the channel matched in [4], the per-user BLER change in [1b] is the policy effect:")
+        L.append("  a better WRF allocation here should coincide with lower WRF BLER for a cliff user.")
+        for r in cm["rows"]:
+            ao, aw = r["aoff"], r["awrf"]
+            if ao and aw:
+                L.append("  %-8s OFF mean%6.2f p10%6.2f p5%6.2f p1%6.2f | "
+                         "WRF mean%6.2f p10%6.2f p5%6.2f p1%6.2f | Δmean%+5.2f dB  KS %.3f"
+                         % (lab[r["u"]], ao["mean"], ao["p10"], ao["p5"], ao["p1"],
+                            aw["mean"], aw["p10"], aw["p5"], aw["p1"],
+                            ao["mean"] - aw["mean"], r["aks"]))
+        L.append("")
     L.append("## [2] first-tx BLER vs weakest-RBG gain (pooled, bins >=30 TBs)")
     cen = 0.5 * (grid[:-1] + grid[1:])
     for b in range(len(res["wtot"])):
@@ -583,15 +607,15 @@ def main():
     add_filter_args(ap)               # ignore-policy flags (min-users,
     a = ap.parse_args()               # reconnect-guard, drop-stale, phase-trim, tmin/tmax)
 
-    (uw_sw, served, wrbg, pol_sw, swen, conn, phase_idx, rnti2u,
-     fbw, fbmean, meta) = load_swap(
+    (T_sw, served, wrbg, pol_sw, swen, conn, phase_idx, rnti2u,
+     per_r2u, fbw, fbmean, meta) = load_swap(
         a.swap, min_users=a.min_users, stale_n=a.drop_stale, guard_s=a.reconnect_guard,
         tmin=a.tmin, tmax=a.tmax, rpu_arg=a.rus_per_user)
     U = meta["U"]
-    res = analyse(a.dl_harq, uw_sw, served, wrbg, pol_sw, swen, rnti2u, U, CEN_GRID,
+    res = analyse(a.dl_harq, T_sw, served, wrbg, pol_sw, swen, per_r2u, U, CEN_GRID,
                   phase_idx, a.phase_trim)
     if (swen == 0).any() and (swen == 1).any():      # A/B run -> channel cross-check
-        res["chan"] = channel_match(fbw, fbmean, swen, conn, phase_idx, a.phase_trim, U)
+        res["chan"] = channel_match(fbw, fbmean, wrbg, swen, conn, phase_idx, a.phase_trim, U)
     lab = user_labels(U, rnti2u, a.sessions)
     targets = [float(x) for x in a.bler_targets.split(",") if x.strip()]
     thr = [(t, gain_threshold(CEN_GRID, res["wtot"], res["wnk"], t)) for t in targets] \
