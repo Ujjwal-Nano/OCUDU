@@ -1,0 +1,1 @@
+Full 30 minutes capture, sounding at 10ms, 15 mcs, A/B toggle,  bler evaluation and mcs at 8, and data rate at 1M
