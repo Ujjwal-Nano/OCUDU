@@ -1,0 +1,8 @@
+user         : 999420000020049
+file         : /home/tud/OCUDU/datasets/Swap_test/TEST111/20261225_1404_TEST111.rb.jsonl.gz
+samples      : 12897   duration 2.1 min   rate 100.0/s
+avg window   : 1000 ms (100 samples)
+re-attach guard: 10s x2 around 0 event(s)
+RBs sounded  : 104   RBG size K=8 → 13 RBGs
+Tc(0.5)      : 1.674 s
+Bc(0.5)      : >37.1 MHz (flat in band)   (RBG width K=8 = 2.88 MHz)

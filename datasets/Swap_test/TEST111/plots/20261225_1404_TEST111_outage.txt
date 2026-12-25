@@ -1,0 +1,20 @@
+weakest-user outage — 20261225_1404_TEST111
+users=4 RUs=12 rus_per_user=3 (from log)
+baselines from: /home/tud/OCUDU/datasets/Swap_test/TEST111/20261225_1404_TEST111.swap.jsonl
+swap curve: swap-ON periods only
+measured operational (swap-OFF): 1%=-24.23 dB  0.1%=-26.18 dB  (5201 periods)
+best fixed (by mean): user->RUs [[8, 7, 6], [0, 9, 10], [3, 4, 2], [1, 11, 5]]
+criterion check: best fixed vs the random fixed draws (higher = better)
+  mean power (lin, dB)   best-fixed= -17.817   random avg= -19.368   best random= -17.826   draws beating best-fixed=0/100
+  mean of dB             best-fixed= -17.927   random avg= -19.474   best random= -17.939   draws beating best-fixed=0/100
+  1% outage              best-fixed= -22.491   random avg= -23.739   best random= -22.418   draws beating best-fixed=1/100
+  0.1% outage            best-fixed= -24.559   random avg= -25.736   best random= -24.529   draws beating best-fixed=2/100
+
+best fixed found by: local search (369,600 allocations, not enumerated)
+random fixed: avg of 100 (seed 0)
+
+Pout=1.0%: best-fixed=-22.49 dB  random=-23.85 dB  operational(measured)=-24.23 dB
+    WRF  $\epsilon$=1: -21.59 dB   gain vs best-fixed=+0.90 dB
+Pout=0.1%: best-fixed=-24.56 dB  random=-26.01 dB  operational(measured)=-26.18 dB
+    WRF  $\epsilon$=1: -23.38 dB   gain vs best-fixed=+1.18 dB
+mean floor: best-fixed=-17.93  WRF  $\epsilon$=1:-17.77
