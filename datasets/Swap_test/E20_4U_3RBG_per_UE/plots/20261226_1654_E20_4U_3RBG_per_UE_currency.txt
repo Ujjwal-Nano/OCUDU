@@ -1,0 +1,28 @@
+swap_currency — 20261226_1654_E20_4U_3RBG_per_UE
+note: Full 30 minutes capture, sounding at 10ms, adative mcs, random rotation of algo 12345,data rate 0.4M, for throughput evaluation of all algos
+
+## config (for cross-run comparison)
+  MCS=0  users=4  RBGs=12  rus_per_user=3  rbs_per_ru=8  N_PRB=104  occupancy=92%
+  swap_period=10 ms  policy(count)=ggm:40311,none:42000,wrf:42000,wuf:40266  epsilon=4  swap_on=73%  mobility=static  speed=n/a  periods=140337
+  WARNING: multiple policies in this log (rotation run) — section [1] mixes policies; re-run with --by-policy (or a single-policy capture).
+
+## [1] CSI-currency / margin-floor (logged allocations, swap-enabled periods only)
+  (A/B run: OFF periods and phase boundaries excluded; swap_on=73%)
+  horizon 1 period(s) = 10 ms: swaps=62734  counterproductive=32.5%  predicted gain realised=10% (wasted=90%)
+  horizon 2 period(s) = 20 ms: swaps=57311  counterproductive=35.1%  predicted gain realised=5% (wasted=95%)
+
+## [2] Parsimonious margin-guard sweep (WRF replay; Gamma_min dB)
+  tau(dB)    swaps/pd  meanGamma       @1%  realizC(t+1)
+  baseline       0.72     -20.20    -24.33        -20.50
+  0.10           0.41     -20.23    -24.37        -20.49  (43% fewer, dMean -0.02 dB)
+  0.20           0.30     -20.24    -24.42        -20.48  (58% fewer, dMean -0.04 dB)
+  0.30           0.22     -20.27    -24.42        -20.48  (70% fewer, dMean -0.06 dB)
+  0.50           0.11     -20.31    -24.50        -20.49  (84% fewer, dMean -0.11 dB)
+  1.00           0.04     -20.47    -24.76        -20.60  (95% fewer, dMean -0.26 dB)
+
+## [3] Decision-cadence sweep (WRF replay; act every K-th period)
+  period(ms)   decisions/pd  swaps/pd  meanGamma       @1%
+  10                   1.00      0.72     -20.20    -24.33  (dMean +0.00 dB)
+  20                   0.50      0.39     -20.35    -24.65  (dMean -0.14 dB)
+  40                   0.25      0.20     -20.45    -24.85  (dMean -0.25 dB)
+  80                   0.12      0.10     -20.55    -25.05  (dMean -0.34 dB)
