@@ -250,6 +250,18 @@ else: print('WARNING: no IMSI users after filter; keeping original sessions', fi
               ${SESSIONS:+--sessions "$SESSIONS"} \
               ${SPEED:+--speed "$SPEED"} --label "$BASE" --note "$NOTE" || true
     fi
+    
+    # ---- AMC throughput / reliability by policy (none/WRF/WUF/GGM) ----
+    # Joins dl_harq (per-TB mcs/ack) to swap (policy/buffer) by time. Per-user,
+    # per-policy goodput + first-tx BLER + mean MCS, OLLA convergence, full-buffer
+    # check. Uses the flow's ue_sessions.json for rnti->user grouping when present.
+    if [ -s "$D/$BASE.swap.jsonl" ] && [ -s "$D/$BASE.dl_harq.jsonl" ]; then
+      python3 "$REPO/tools/eval_amc_throughput.py" \
+              --swap   "$D/$BASE.swap.jsonl" \
+              --dlharq "$D/$BASE.dl_harq.jsonl" \
+              --out-prefix "$P/${BASE}_amc" \
+              ${SESSIONS:+--sessions "$SESSIONS"} || true
+    fi
 
     # ---- (6) HEAVY: all-algorithm comparison — run LAST so the fast results
     # (BLER, currency, outage) land first and are readable while this grinds the

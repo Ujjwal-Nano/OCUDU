@@ -118,6 +118,8 @@ def main():
                     help="(heuristic only) drop users below this fraction of the busiest user's TBs")
     ap.add_argument("--reconnect-guard", type=float, default=2.0,
                     help="seconds trimmed around each RNTI attach/detach (reconnect transient); 0=off")
+    ap.add_argument("--outage-threshold", type=float, default=0.4,
+                    help="target rate (Mbps) for goodput outage = P(1s goodput < this)")
     args = ap.parse_args()
 
     swap_rows, swbad = load_jsonl(args.swap)
@@ -247,6 +249,10 @@ def main():
     mcs_sum = defaultdict(float); mcs_n = defaultdict(int)
     ntb = defaultdict(int)
     conv = defaultdict(list)
+    ack_any = defaultdict(int)        # (pol,u) -> delivered episodes (ACK on any tx)
+    ack_retx = defaultdict(int)       # (pol,u,min(nretx,4)) -> delivered count at that depth
+    secbits = defaultdict(float)      # (u,sec) -> delivered bits (for outage tail)
+    secpol = {}                       # (u,sec) -> policy
     trimmed_guard = 0
 
     for r in dl_rows:
@@ -267,7 +273,12 @@ def main():
         status = r.get("status")
         ack = (status == 1) if status is not None else bool(r.get("ack", 0))
         if ack:
-            deliv_bits[key] += r.get("tbs", 0) * 8.0
+            bits = r.get("tbs", 0) * 8.0
+            deliv_bits[key] += bits
+            ack_any[key] += 1
+            ack_retx[(pol, u, min(r.get("nof_retxs", 0), 4))] += 1
+            sec = int((t - times[0]) // 1000)
+            secbits[(u, sec)] += bits; secpol[(u, sec)] = pol
         if r.get("nof_retxs", 1) == 0 and status in (0, 1):
             (ftx_ack if status == 1 else ftx_nack)[key] += 1
             if have_mcs and "mcs" in r:
@@ -285,6 +296,38 @@ def main():
     def meanmcs(p, u):
         n = mcs_n[(p, u)]
         return mcs_sum[(p, u)] / n if n else float("nan")
+
+    def residual(p, u):
+        # Approx residual loss = first-tx episodes that never delivered after all HARQ retx.
+        # Counter-based (no per-pid pairing), so it's only accurate to ~1%; clamped at 0.
+        # Exact residual needs pid grouping, but retx here is rare (see mean-retx), so it's ~0.
+        f = ftx_ack[(p, u)] + ftx_nack[(p, u)]
+        return max(0.0, 100.0 * (1 - ack_any[(p, u)] / f)) if f else float("nan")
+
+    def mean_retx(p, u):
+        a = ack_any[(p, u)]
+        return sum(k * ack_retx[(p, u, k)] for k in range(5)) / a if a else float("nan")
+
+    def first_try(p, u):
+        a = ack_any[(p, u)]
+        return 100.0 * ack_retx[(p, u, 0)] / a if a else float("nan")
+
+    def gp_array(p, u):
+        # per-1s-interval goodput values (Mbps) for (policy,user)
+        return np.array(sorted(secbits[(uu, s)] / 1e6 for (uu, s) in secbits
+                               if uu == u and secpol.get((uu, s)) == p))
+
+    def outage(p, u):
+        # per-1s-interval goodput (Mbps): mean, p10, p1(worst)
+        a = gp_array(p, u)
+        if len(a) < 10:
+            return (float("nan"),) * 3
+        return float(a.mean()), float(np.percentile(a, 10)), float(np.percentile(a, 1))
+
+    def outage_frac(p, u):
+        # outage probability = P(1s goodput < target rate), in %
+        a = gp_array(p, u)
+        return 100.0 * float(np.mean(a < args.outage_threshold)) if len(a) else float("nan")
 
     # ---- weak user = kept user with lowest overall mean first-tx MCS ----
     weak = None
@@ -313,6 +356,23 @@ def main():
             g = thr(p, weak)
             d = 100 * (g - base) / base if base else float("nan")
             print(f"   {POLICY_LABEL[p]:<8} goodput {g:.2f} Mbps  ({d:+.0f}% vs No-swap)")
+
+    print("\n=== Reliability tail: residual loss (after all HARQ retx) + retx depth ===")
+    for u in users:
+        tag = "*" if u == weak else " "
+        for p in POLICY_ORDER:
+            print(f"  {u}{tag} {POLICY_LABEL[p]:<9} residual {residual(p,u):5.2f}%"
+                  f"  mean-retx/deliv {mean_retx(p,u):.3f}  first-try {first_try(p,u):5.1f}%")
+        print()
+
+    print(f"=== Goodput per 1 s interval (Mbps) + outage = P(rate < {args.outage_threshold}) ===")
+    for u in users:
+        tag = "*" if u == weak else " "
+        for p in POLICY_ORDER:
+            m, p10, p1 = outage(p, u)
+            print(f"  {u}{tag} {POLICY_LABEL[p]:<9} mean {m:.3f}  p10 {p10:.3f}  p1 {p1:.3f}"
+                  f"  outage {outage_frac(p,u):5.1f}%")
+        print()
 
     # ---- figures ----
     x = np.arange(len(users)); w = 0.2
@@ -343,6 +403,45 @@ def main():
     grouped(bler, "First-tx BLER (%)",
             "First-transmission DL BLER by user and swap policy",
             f"{args.out_prefix}_bler.png")
+    grouped(residual, "Residual loss after HARQ (%)",
+            "Residual DL loss by user and policy (TBs failing all retx)",
+            f"{args.out_prefix}_residual.png")
+    grouped(mean_retx, "Mean retransmissions per delivered TB",
+            "HARQ retx depth by user and policy (lower = more first-try)",
+            f"{args.out_prefix}_retx.png")
+
+    # ---- weak user: goodput CCDF (outage curve) + BLER-vs-outage scatter ----
+    th = args.outage_threshold
+    if weak:
+        arrs = {p: gp_array(p, weak) for p in POLICY_ORDER}
+        if all(len(arrs[p]) >= 10 for p in POLICY_ORDER):
+            # (a) CCDF: P(1s goodput > x), one curve per policy
+            fig, ax = plt.subplots(figsize=(7, 4.5))
+            for p in POLICY_ORDER:
+                xc = arrs[p]; yc = 1.0 - np.arange(len(xc)) / len(xc)
+                ax.plot(xc, yc, color=POLICY_COLOR[p], lw=1.6, label=POLICY_LABEL[p])
+            ax.axvline(th, ls="--", color="0.4", lw=1)
+            ax.text(th, 0.02, f" {th} Mbps target", fontsize=8, color="0.4")
+            ax.set_xlabel("Per-1 s goodput  x  (Mbps)")
+            ax.set_ylabel("P(goodput > x)")
+            ax.set_title(f"Weak user ({user_name[weak]}): goodput CCDF by policy")
+            ax.set_ylim(0, 1); ax.legend(frameon=False)
+            fig.tight_layout(); fig.savefig(f"{args.out_prefix}_outage_ccdf.png")
+            plt.close(fig); print("wrote", f"{args.out_prefix}_outage_ccdf.png")
+
+            # (b) BLER vs outage scatter, one marker per policy
+            fig, ax = plt.subplots(figsize=(6.2, 4.5))
+            for p in POLICY_ORDER:
+                bx = bler(p, weak); oy = outage_frac(p, weak)
+                ax.scatter(bx, oy, s=130, color=POLICY_COLOR[p],
+                           edgecolor="black", zorder=3)
+                ax.annotate(POLICY_LABEL[p], (bx, oy), textcoords="offset points",
+                            xytext=(6, 6), fontsize=9)
+            ax.set_xlabel("First-tx BLER (%)")
+            ax.set_ylabel(f"Goodput outage: P(1 s rate < {th} Mbps) (%)")
+            ax.set_title(f"Weak user ({user_name[weak]}): reliability vs outage, by policy")
+            fig.tight_layout(); fig.savefig(f"{args.out_prefix}_bler_vs_outage.png")
+            plt.close(fig); print("wrote", f"{args.out_prefix}_bler_vs_outage.png")
     if have_mcs:
         grouped(meanmcs, "Mean first-tx MCS",
                 "Mean DL MCS by user and swap policy",
