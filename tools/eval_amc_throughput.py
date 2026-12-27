@@ -5,27 +5,29 @@ randomized swap-policy capture (none / WRF / WUF / GGM).
 
 Joins per-TB DL HARQ feedback (dl_harq.jsonl) to the active swap policy
 (swap_metrics.jsonl) by wall-clock time, trims an OLLA warm-up window at the
-start of every policy block, drops reconnection fragments, auto-identifies the
-weak user, and reports per-user, per-policy:
+start of every policy block, folds reconnection RNTIs to logical users, and
+reports per-user, per-policy:
 
-    * delivered DL goodput (Mbps) = sum(tbs where ack) / active_time
+    * delivered DL goodput (Mbps) = sum(tbs where ack) / present_time
+      (per-user time the user was actually active; --legacy-denom uses the old
+      whole-policy active_time instead)
     * first-transmission BLER (%) = NACK / (ACK + NACK), DTX excluded
     * mean first-tx MCS
     * N transport blocks
 
-Plus full-buffer verification (buffer_bytes over time) and OLLA convergence
-(mean MCS vs seconds-into-block). Figures: *_goodput/_bler/_mcs/_olla/_buffer.png
+Folding (important): the gNB RECYCLES RNTI values across logical users over the
+run, so a *global* rnti->user map misattributes traffic (~19% of TBs in E22).
+When the swap log carries a per-slot 'u' index, this script folds TIME-AWARELY:
+each TB is attributed to whichever user held that RNTI *at the TB's time*, and
+each user's present time is taken from the 'u' slot directly. Two diagnostics are
+printed so a churny user is visible but not silently trusted:
+  * presence balance  (present-fraction per user x policy)
+  * channel match     (mean raw per-RU CSI per user x policy; swap can't change
+                       raw CSI, so a large spread => that user's policies sampled
+                       different channel => its comparison is confounded)
 
-Usage
------
-    python3 eval_amc_throughput.py --swap SWAP.jsonl --dlharq DL.jsonl \
-        [--warmup auto] [--out-prefix PREFIX] [--min-frac 0.02]
-
---warmup : seconds trimmed from each policy block. "auto" (default) uses
-           20% of the median block length, capped at 5 s, so it works for both
-           short (smoke) and long (production) blocks. A number forces that value.
---min-frac : users with fewer than this fraction of the busiest user's TBs are
-           treated as reconnection fragments and dropped (default 0.02).
+Plus full-buffer check (buffer_bytes) and OLLA convergence. Figures:
+*_goodput/_bler/_mcs/_residual/_retx/_olla/_buffer/_outage_ccdf/_bler_vs_outage.png
 """
 
 import argparse
@@ -112,14 +114,28 @@ def main():
                     help='seconds trimmed per block, or "auto" (default)')
     ap.add_argument("--out-prefix", default="amc_eval")
     ap.add_argument("--sessions", default=None,
-                    help="ue_sessions.json from the flow (rnti->user grouping; folds reconnections). "
-                         "If given, used instead of the built-in RNTI heuristic.")
+                    help="ue_sessions.json (rnti->user). Only used for display names / as a "
+                         "fallback when the swap log has no 'u' field.")
     ap.add_argument("--min-frac", type=float, default=0.02,
-                    help="(heuristic only) drop users below this fraction of the busiest user's TBs")
-    ap.add_argument("--reconnect-guard", type=float, default=2.0,
-                    help="seconds trimmed around each RNTI attach/detach (reconnect transient); 0=off")
+                    help="(heuristic fallback only) drop users below this fraction of the busiest "
+                         "user's TBs")
+    ap.add_argument("--reconnect-guard", type=float, default=0.0,
+                    help="seconds trimmed around each RNTI attach/detach; 0=off (default). "
+                         "With heavy churn this over-trims, so it is off by default now that "
+                         "present-time + time-aware folding handle absence directly.")
     ap.add_argument("--outage-threshold", type=float, default=0.4,
                     help="target rate (Mbps) for goodput outage = P(1s goodput < this)")
+    ap.add_argument("--legacy-denom", action="store_true",
+                    help="divide goodput by whole-policy active time (old behaviour) instead of "
+                         "each user's own present time")
+    ap.add_argument("--backlog-min", type=float, default=2000.0,
+                    help="bytes; a user counts as backlogged in a slot if buffer_bytes exceeds this")
+    ap.add_argument("--force-heuristic", action="store_true",
+                    help="force the RNTI-count heuristic grouping even when the swap log has a 'u' "
+                         "field (not recommended; the 'u' field folds churn correctly)")
+    ap.add_argument("--weak-by", choices=["served", "mcs"], default="served",
+                    help="criterion for the weak user: lowest mean channel 'served' (default) or "
+                         "lowest mean first-tx MCS")
     args = ap.parse_args()
 
     swap_rows, swbad = load_jsonl(args.swap)
@@ -134,21 +150,55 @@ def main():
     # ---- warm-up: auto = 20% of median block, cap 5 s ----
     blk_durs = sorted((t1 - t0) / 1000.0 for _, t0, t1 in blocks)
     med_blk = blk_durs[len(blk_durs) // 2] if blk_durs else 0.0
-    if str(args.warmup).lower() == "auto":
-        warmup_s = min(0.2 * med_blk, 5.0)
-    else:
-        warmup_s = float(args.warmup)
+    warmup_s = min(0.2 * med_blk, 5.0) if str(args.warmup).lower() == "auto" else float(args.warmup)
     warmup_ms = warmup_s * 1000.0
 
-    # ---- rnti -> user grouping ----
-    # Preferred: the flow's ue_sessions.json (folds reconnections by IMSI/TMSI).
-    # Fallback: built-in heuristic (sorted RNTI, drop small fragments).
     have_mcs = any("mcs" in r for r in dl_rows)
-    umap = {}          # rnti -> user label (u0..uN)
-    user_name = {}     # label -> display name (IMSI/TMSI key, or the RNTI)
-    dropped = {}
+    swap_has_u = any("u" in ue for r in swap_rows[:200] if "users" in r for ue in r["users"])
+    TIME_AWARE = swap_has_u and not args.force_heuristic
 
-    if args.sessions:
+    # ---- folding: rnti -> logical user ----
+    # TIME_AWARE: use the swap log's per-slot 'u' index; build per-RNTI (t,u) samples so a TB can
+    # be attributed to whichever user held that RNTI at the TB's time (RNTIs are recycled).
+    umap = {}          # rnti -> label (sessions/heuristic fallback only)
+    user_name = {}
+    dropped = {}
+    rnti_t = defaultdict(list)
+    rnti_u = defaultdict(list)
+
+    if TIME_AWARE:
+        uset = set()
+        swq = sorted((r for r in swap_rows if "t" in r), key=lambda r: r["t"])
+        for r in swq:
+            tt = r["t"]
+            for ue in r.get("users", []):
+                uu = ue.get("u"); rn = ue.get("rnti"); sv = ue.get("served", 0.0)
+                if uu is None or rn in (None, 0) or sv <= 1e-6:
+                    continue
+                rnti_t[rn].append(tt); rnti_u[rn].append(uu); uset.add(uu)
+        for rn in rnti_t:
+            order = sorted(range(len(rnti_t[rn])), key=lambda k: rnti_t[rn][k])
+            rnti_t[rn] = [rnti_t[rn][k] for k in order]
+            rnti_u[rn] = [rnti_u[rn][k] for k in order]
+        users = [f"u{u}" for u in sorted(uset)]
+        for u in sorted(uset):
+            user_name[f"u{u}"] = f"u{u}"
+        print(f"grouping: swap-log 'u' field, time-aware ({len(users)} users, {len(rnti_t)} RNTIs)")
+
+        def user_of(rn, t):
+            ts = rnti_t.get(rn)
+            if not ts:
+                return None
+            j = bisect.bisect_left(ts, t)
+            if j <= 0:
+                k = 0
+            elif j >= len(ts):
+                k = len(ts) - 1
+            else:
+                k = j - 1 if abs(ts[j - 1] - t) <= abs(ts[j] - t) else j
+            return f"u{rnti_u[rn][k]}"
+
+    elif args.sessions:
         d = json.load(open(args.sessions))
         users_obj = d.get("users", d) if isinstance(d, dict) else d
 
@@ -182,8 +232,11 @@ def main():
             for rn in _rntis(users_obj[uk]):
                 umap[rn] = lab
         users = sorted(set(umap.values()), key=lambda s: int(s[1:]))
-        print(f"grouping: ue_sessions.json ({len(users)} users, "
-              f"{len(umap)} RNTIs folded)")
+        print(f"grouping: ue_sessions.json ({len(users)} users, {len(umap)} RNTIs) [static map]")
+
+        def user_of(rn, t):
+            return umap.get(rn)
+
     else:
         ntb_total = defaultdict(int)
         for r in dl_rows:
@@ -196,7 +249,14 @@ def main():
         user_name = {f"u{i}": str(r) for i, r in enumerate(keep)}
         users = [umap[r] for r in keep]
         dropped = {r: ntb_total[r] for r in sorted(set(ntb_total) - set(keep))}
-        print("grouping: built-in RNTI heuristic (no --sessions given)")
+        print("grouping: built-in RNTI heuristic (no 'u' field, no --sessions) [static map]")
+
+        def user_of(rn, t):
+            return umap.get(rn)
+
+    if not TIME_AWARE and not args.legacy_denom:
+        args.legacy_denom = True
+        print("note: no swap 'u' field -> present time is not available; using whole-policy denominator")
 
     span = (times[-1] - times[0]) / 1000.0
     bpol = defaultdict(int)
@@ -211,24 +271,21 @@ def main():
 
     active_s = active_time_per_policy(blocks, warmup_ms)
 
-    # ---- reconnect guard: trim a window around each RNTI's attach/detach ----
-    # A kept RNTI whose first TB is well after capture start = a (re)attach; whose
-    # last TB is well before capture end = a drop. Trim +/- guard around those
-    # moments, so the drop->gap->reattach transient (NACK bursts, OLLA re-converge)
-    # doesn't contaminate per-policy stats. Data-driven -> works with or without sessions.
+    # ---- optional reconnect guard (off by default) ----
     guard_ms = args.reconnect_guard * 1000.0
     bad_iv = []
     if guard_ms > 0:
+        known = set(rnti_t) if TIME_AWARE else set(umap)
         rfirst, rlast = {}, {}
         for r in dl_rows:
             t = r.get("t"); rn = r.get("rnti")
-            if t is None or rn not in umap:
+            if t is None or rn not in known:
                 continue
             if rn not in rfirst or t < rfirst[rn]: rfirst[rn] = t
             if rn not in rlast or t > rlast[rn]:   rlast[rn] = t
         if rfirst:
             g0, g1 = min(rfirst.values()), max(rlast.values())
-            for rn in umap:
+            for rn in known:
                 if rn in rfirst and rfirst[rn] > g0 + guard_ms:
                     bad_iv.append((rfirst[rn] - guard_ms, rfirst[rn] + guard_ms))
                 if rn in rlast and rlast[rn] < g1 - guard_ms:
@@ -244,20 +301,59 @@ def main():
                 break
         return False
 
+    # ---- present-time + diagnostics pass (only when TIME_AWARE) ----
+    prestime = defaultdict(float)       # (u, pol) -> s present
+    backprestime = defaultdict(float)   # (u, pol) -> s present & backlogged
+    poltime_slot = defaultdict(float)   # pol -> s (slot basis, for balance ratio)
+    csi_sum = defaultdict(float); csi_n = defaultdict(int)
+    served_sum = defaultdict(float); served_n = defaultdict(int)
+    if TIME_AWARE:
+        swq2 = sorted((r for r in swap_rows if "t" in r), key=lambda r: r["t"])
+        stt = [r["t"] for r in swq2]
+        for i in range(len(swq2) - 1):
+            dur = (stt[i + 1] - stt[i]) / 1000.0        # seconds
+            if dur <= 0 or dur > 2.0:                   # skip stall gaps
+                continue
+            p = policy_at(stt[i], times, pols)
+            if p not in POLICY_ORDER:
+                continue
+            b0 = block_start_at(stt[i], blocks)
+            if b0 is None or (stt[i] - b0) < warmup_ms:
+                continue
+            if bad_iv and in_guard(stt[i]):
+                continue
+            poltime_slot[p] += dur
+            for ue in swq2[i].get("users", []):
+                uu = ue.get("u"); rn = ue.get("rnti"); sv = ue.get("served", 0.0); csi = ue.get("csi")
+                if uu is None or rn in (None, 0) or sv <= 1e-6:
+                    continue
+                lab = f"u{uu}"
+                prestime[(lab, p)] += dur
+                served_sum[lab] += sv; served_n[lab] += 1
+                if csi:
+                    csi_sum[(lab, p)] += float(sum(csi)) / len(csi); csi_n[(lab, p)] += 1
+                bb = ue.get("buffer_bytes")
+                if bb is not None and bb > args.backlog_min:
+                    backprestime[(lab, p)] += dur
+
+    # ---- per-TB accumulation ----
     deliv_bits = defaultdict(float)
     ftx_ack = defaultdict(int); ftx_nack = defaultdict(int)
     mcs_sum = defaultdict(float); mcs_n = defaultdict(int)
     ntb = defaultdict(int)
     conv = defaultdict(list)
-    ack_any = defaultdict(int)        # (pol,u) -> delivered episodes (ACK on any tx)
-    ack_retx = defaultdict(int)       # (pol,u,min(nretx,4)) -> delivered count at that depth
-    secbits = defaultdict(float)      # (u,sec) -> delivered bits (for outage tail)
-    secpol = {}                       # (u,sec) -> policy
+    ack_any = defaultdict(int)
+    ack_retx = defaultdict(int)
+    secbits = defaultdict(float)
+    secpol = {}
     trimmed_guard = 0
 
     for r in dl_rows:
         t = r.get("t"); rnti = r.get("rnti")
-        if t is None or rnti not in umap:
+        if t is None:
+            continue
+        u = user_of(rnti, t)
+        if u is None:
             continue
         pol = policy_at(t, times, pols)
         if pol not in POLICY_ORDER:
@@ -268,7 +364,7 @@ def main():
         if bad_iv and in_guard(t):
             trimmed_guard += 1
             continue
-        u = umap[rnti]; key = (pol, u)
+        key = (pol, u)
         ntb[key] += 1
         status = r.get("status")
         ack = (status == 1) if status is not None else bool(r.get("ack", 0))
@@ -286,7 +382,7 @@ def main():
                 conv[pol].append(((t - b0) / 1000.0, r["mcs"]))
 
     def thr(p, u):
-        a = active_s.get(p, 0.0)
+        a = active_s.get(p, 0.0) if args.legacy_denom else prestime.get((u, p), 0.0)
         return deliv_bits[(p, u)] / a / 1e6 if a > 0 else 0.0
 
     def bler(p, u):
@@ -298,9 +394,6 @@ def main():
         return mcs_sum[(p, u)] / n if n else float("nan")
 
     def residual(p, u):
-        # Approx residual loss = first-tx episodes that never delivered after all HARQ retx.
-        # Counter-based (no per-pid pairing), so it's only accurate to ~1%; clamped at 0.
-        # Exact residual needs pid grouping, but retx here is rare (see mean-retx), so it's ~0.
         f = ftx_ack[(p, u)] + ftx_nack[(p, u)]
         return max(0.0, 100.0 * (1 - ack_any[(p, u)] / f)) if f else float("nan")
 
@@ -313,49 +406,84 @@ def main():
         return 100.0 * ack_retx[(p, u, 0)] / a if a else float("nan")
 
     def gp_array(p, u):
-        # per-1s-interval goodput values (Mbps) for (policy,user)
         return np.array(sorted(secbits[(uu, s)] / 1e6 for (uu, s) in secbits
                                if uu == u and secpol.get((uu, s)) == p))
 
     def outage(p, u):
-        # per-1s-interval goodput (Mbps): mean, p10, p1(worst)
         a = gp_array(p, u)
         if len(a) < 10:
             return (float("nan"),) * 3
         return float(a.mean()), float(np.percentile(a, 10)), float(np.percentile(a, 1))
 
     def outage_frac(p, u):
-        # outage probability = P(1s goodput < target rate), in %
         a = gp_array(p, u)
         return 100.0 * float(np.mean(a < args.outage_threshold)) if len(a) else float("nan")
 
-    # ---- weak user = kept user with lowest overall mean first-tx MCS ----
+    # ---- weak user ----
     weak = None
-    if have_mcs and users:
+    if args.weak_by == "served" and served_n:
+        cand = {u: served_sum[u] / served_n[u] for u in users if served_n.get(u)}
+        if cand:
+            weak = min(cand, key=cand.get)
+    if weak is None and have_mcs and users:
         allmcs = {u: (sum(mcs_sum[(p, u)] for p in POLICY_ORDER),
                       sum(mcs_n[(p, u)] for p in POLICY_ORDER)) for u in users}
         cand = {u: s / n for u, (s, n) in allmcs.items() if n}
         if cand:
             weak = min(cand, key=cand.get)
+    weak_desc = "lowest mean channel (served)" if (args.weak_by == "served" and served_n) else "lowest mean MCS"
+
+    denom_desc = "whole-policy active time (--legacy-denom)" if args.legacy_denom else "each user's own present time"
+
+    # ---- diagnostics (TIME_AWARE only) ----
+    if TIME_AWARE:
+        print("\n=== Presence balance: present-fraction per user x policy ===")
+        print("(flat across policies => not presence-confounded; a large spread flags a churny user)")
+        print(f"{'user':<5}" + "".join(f"{POLICY_LABEL[p]:>9}" for p in POLICY_ORDER) + f"{'spread':>9}")
+        for u in users:
+            fr = [prestime[(u, p)] / poltime_slot[p] if poltime_slot.get(p, 0) > 0 else float("nan")
+                  for p in POLICY_ORDER]
+            fin = [x for x in fr if x == x]
+            sp = (max(fin) - min(fin)) if fin else float("nan")
+            flag = "  <-- imbalanced" if (fin and sp > 0.10) else ""
+            print(f"{u:<5}" + "".join(f"{x:>9.2f}" for x in fr) + f"{sp:>9.2f}" + flag)
+
+        print("\n=== Channel match: mean raw per-RU CSI over present slots, per user x policy ===")
+        print("(swap does not change raw CSI; a large %spread => that user's policies saw different channel)")
+        print(f"{'user':<5}" + "".join(f"{POLICY_LABEL[p]:>9}" for p in POLICY_ORDER) + f"{'%spread':>9}")
+        for u in users:
+            cv = [csi_sum[(u, p)] / csi_n[(u, p)] if csi_n.get((u, p), 0) > 0 else float("nan")
+                  for p in POLICY_ORDER]
+            fin = [x for x in cv if x == x]
+            rel = (max(fin) - min(fin)) / (sum(fin) / len(fin)) * 100 if fin else float("nan")
+            flag = "  <-- channel-confounded" if (fin and rel > 20) else ""
+            print(f"{u:<5}" + "".join(f"{x:>9.5f}" for x in cv) + f"{rel:>8.0f}%" + flag)
+
+        print("\n=== Backlogged fraction of present time (buffer > backlog-min), per user x policy ===")
+        print(f"{'user':<5}" + "".join(f"{POLICY_LABEL[p]:>9}" for p in POLICY_ORDER))
+        for u in users:
+            fr = [backprestime[(u, p)] / prestime[(u, p)] if prestime.get((u, p), 0) > 0 else float("nan")
+                  for p in POLICY_ORDER]
+            print(f"{u:<5}" + "".join(f"{x:>9.2f}" for x in fr))
 
     if guard_ms > 0:
-        print(f"TBs trimmed by reconnect guard: {trimmed_guard}")
-    print("\n=== Per-user, per-policy (warm-up + reconnect-guard trimmed) ===")
+        print(f"\nTBs trimmed by reconnect guard: {trimmed_guard}")
+    print(f"\n=== Per-user, per-policy (warm-up trimmed; goodput / {denom_desc}) ===")
     hdr = f"{'user':<5}{'policy':<9}{'Goodput(Mbps)':>14}{'BLER(%)':>9}{'meanMCS':>9}{'N':>8}"
     print(hdr); print("-" * len(hdr))
     for u in users:
         tag = "  [WEAK]" if u == weak else ""
         for p in POLICY_ORDER:
-            print(f"{u:<5}{POLICY_LABEL[p]:<9}{thr(p,u):>14.2f}"
+            print(f"{u:<5}{POLICY_LABEL[p]:<9}{thr(p,u):>14.3f}"
                   f"{bler(p,u):>9.2f}{meanmcs(p,u):>9.2f}{ntb[(p,u)]:>8}")
         print(f"   ^ {u}{tag}  ({user_name[u]})\n")
     if weak:
         base = thr("none", weak)
-        print(f"WEAK USER = {weak} ({user_name[weak]}):")
+        print(f"WEAK USER = {weak} ({user_name[weak]}; {weak_desc}):")
         for p in ["wrf", "wuf", "ggm"]:
             g = thr(p, weak)
             d = 100 * (g - base) / base if base else float("nan")
-            print(f"   {POLICY_LABEL[p]:<8} goodput {g:.2f} Mbps  ({d:+.0f}% vs No-swap)")
+            print(f"   {POLICY_LABEL[p]:<8} goodput {g:.3f} Mbps  ({d:+.0f}% vs No-swap)")
 
     print("\n=== Reliability tail: residual loss (after all HARQ retx) + retx depth ===")
     for u in users:
@@ -391,7 +519,7 @@ def main():
                                     ha="center", va="bottom", fontsize=7)
         xl = [f"{u}*" if u == weak else u for u in users]
         ax.set_xticks(x); ax.set_xticklabels(xl)
-        ax.set_xlabel("User  (* = weak user, lowest mean MCS)")
+        ax.set_xlabel(f"User  (* = weak user, {weak_desc})")
         ax.set_ylabel(ylabel); ax.set_title(title)
         ax.legend(title="Policy", ncol=4, frameon=False,
                   loc="upper center", bbox_to_anchor=(0.5, -0.14))
@@ -410,12 +538,10 @@ def main():
             "HARQ retx depth by user and policy (lower = more first-try)",
             f"{args.out_prefix}_retx.png")
 
-    # ---- weak user: goodput CCDF (outage curve) + BLER-vs-outage scatter ----
     th = args.outage_threshold
     if weak:
         arrs = {p: gp_array(p, weak) for p in POLICY_ORDER}
         if all(len(arrs[p]) >= 10 for p in POLICY_ORDER):
-            # (a) CCDF: P(1s goodput > x), one curve per policy
             fig, ax = plt.subplots(figsize=(7, 4.5))
             for p in POLICY_ORDER:
                 xc = arrs[p]; yc = 1.0 - np.arange(len(xc)) / len(xc)
@@ -429,12 +555,10 @@ def main():
             fig.tight_layout(); fig.savefig(f"{args.out_prefix}_outage_ccdf.png")
             plt.close(fig); print("wrote", f"{args.out_prefix}_outage_ccdf.png")
 
-            # (b) BLER vs outage scatter, one marker per policy
             fig, ax = plt.subplots(figsize=(6.2, 4.5))
             for p in POLICY_ORDER:
                 bx = bler(p, weak); oy = outage_frac(p, weak)
-                ax.scatter(bx, oy, s=130, color=POLICY_COLOR[p],
-                           edgecolor="black", zorder=3)
+                ax.scatter(bx, oy, s=130, color=POLICY_COLOR[p], edgecolor="black", zorder=3)
                 ax.annotate(POLICY_LABEL[p], (bx, oy), textcoords="offset points",
                             xytext=(6, 6), fontsize=9)
             ax.set_xlabel("First-tx BLER (%)")
@@ -467,15 +591,22 @@ def main():
         fig.tight_layout(); fig.savefig(f"{args.out_prefix}_olla.png")
         plt.close(fig); print("wrote", f"{args.out_prefix}_olla.png")
 
-    buf = defaultdict(lambda: ([], [])); t0 = times[0]   # keyed by user label
+    # buffer plot: key by the swap 'u' slot (time-correct) when available, else by umap
+    buf = defaultdict(lambda: ([], [])); t0 = times[0]
     for r in swap_rows:
         t = r.get("t")
         if t is None:
             continue
         for ue in r.get("users", []):
-            rn = ue.get("rnti"); bb = ue.get("buffer_bytes")
-            if rn in umap and bb is not None:
-                lab = umap[rn]
+            bb = ue.get("buffer_bytes")
+            if bb is None:
+                continue
+            if TIME_AWARE:
+                uu = ue.get("u")
+                lab = f"u{uu}" if uu is not None else None
+            else:
+                lab = umap.get(ue.get("rnti"))
+            if lab in users:
                 buf[lab][0].append((t - t0) / 1000.0); buf[lab][1].append(bb / 1e3)
     if any(buf[u][0] for u in users):
         fig, ax = plt.subplots(figsize=(8, 4.3))

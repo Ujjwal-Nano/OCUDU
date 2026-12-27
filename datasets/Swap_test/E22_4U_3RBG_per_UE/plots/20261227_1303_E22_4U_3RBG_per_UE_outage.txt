@@ -1,0 +1,20 @@
+weakest-user outage — 20261227_1303_E22_4U_3RBG_per_UE
+users=4 RUs=12 rus_per_user=3 (from log)
+baselines from: /home/tud/OCUDU/datasets/Swap_test/E22_4U_3RBG_per_UE/20261227_1303_E22_4U_3RBG_per_UE.swap.jsonl
+swap curve: swap-ON periods only
+measured operational (swap-OFF): 1%=-24.83 dB  0.1%=-28.45 dB  (26344 periods)
+best fixed (by mean): user->RUs [[1, 10, 2], [0, 11, 7], [5, 4, 9], [6, 3, 8]]
+criterion check: best fixed vs the random fixed draws (higher = better)
+  mean power (lin, dB)   best-fixed= -17.029   random avg= -17.769   best random= -17.252   draws beating best-fixed=0/100
+  mean of dB             best-fixed= -17.596   random avg= -18.307   best random= -17.762   draws beating best-fixed=0/100
+  1% outage              best-fixed= -24.723   random avg= -25.159   best random= -24.596   draws beating best-fixed=5/100
+  0.1% outage            best-fixed= -28.385   random avg= -28.338   best random= -28.098   draws beating best-fixed=70/100
+
+best fixed found by: local search (369,600 allocations, not enumerated)
+random fixed: avg of 100 (seed 0)
+
+Pout=1.0%: best-fixed=-24.72 dB  random=-25.27 dB  operational(measured)=-24.83 dB
+    GGM  $\epsilon$=2: -23.59 dB   gain vs best-fixed=+1.14 dB
+Pout=0.1%: best-fixed=-28.39 dB  random=-28.35 dB  operational(measured)=-28.45 dB
+    GGM  $\epsilon$=2: -27.37 dB   gain vs best-fixed=+1.02 dB
+mean floor: best-fixed=-17.60  GGM  $\epsilon$=2:-16.09

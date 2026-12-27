@@ -1,0 +1,28 @@
+swap_currency — 20261227_1303_E22_4U_3RBG_per_UE
+note: Full 30 minutes capture, sounding at 10ms, adative mcs, random rotation of algo 777
+
+## config (for cross-run comparison)
+  MCS=0  users=4  RBGs=12  rus_per_user=3  rbs_per_ru=8  N_PRB=104  occupancy=92%
+  swap_period=13 ms  policy(count)=ggm:52380,none:52000,wrf:51794,wuf:52000  epsilon=2  swap_on=77%  mobility=static  speed=n/a  periods=108721
+  WARNING: multiple policies in this log (rotation run) — section [1] mixes policies; re-run with --by-policy (or a single-policy capture).
+
+## [1] CSI-currency / margin-floor (logged allocations, swap-enabled periods only)
+  (A/B run: OFF periods and phase boundaries excluded; swap_on=77%)
+  horizon 1 period(s) = 13 ms: swaps=59462  counterproductive=23.3%  predicted gain realised=64% (wasted=36%)
+  horizon 2 period(s) = 26 ms: swaps=47607  counterproductive=26.1%  predicted gain realised=46% (wasted=54%)
+
+## [2] Parsimonious margin-guard sweep (WRF replay; Gamma_min dB)
+  tau(dB)    swaps/pd  meanGamma       @1%  realizC(t+1)
+  baseline       0.68     -16.32    -23.78        -16.54
+  0.10           0.34     -16.36    -23.87        -16.57  (50% fewer, dMean -0.04 dB)
+  0.20           0.27     -16.38    -23.87        -16.58  (60% fewer, dMean -0.05 dB)
+  0.30           0.23     -16.40    -23.91        -16.60  (66% fewer, dMean -0.08 dB)
+  0.50           0.17     -16.47    -23.99        -16.66  (75% fewer, dMean -0.15 dB)
+  1.00           0.09     -16.76    -24.25        -16.89  (87% fewer, dMean -0.44 dB)
+
+## [3] Decision-cadence sweep (WRF replay; act every K-th period)
+  period(ms)   decisions/pd  swaps/pd  meanGamma       @1%
+  13                   1.00      0.68     -16.32    -23.78  (dMean +0.00 dB)
+  26                   0.50      0.38     -16.50    -24.12  (dMean -0.18 dB)
+  52                   0.25      0.21     -16.69    -24.49  (dMean -0.37 dB)
+  104                  0.12      0.11     -16.88    -24.68  (dMean -0.56 dB)
