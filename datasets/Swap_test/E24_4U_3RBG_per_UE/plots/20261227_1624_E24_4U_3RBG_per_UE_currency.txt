@@ -1,0 +1,28 @@
+swap_currency — 20261227_1624_E24_4U_3RBG_per_UE
+note: Full 30 minutes capture, sounding at 10ms, adative mcs, random rotation of algo 12345,data rate 1.2M, for throughput evaluation of all algos
+
+## config (for cross-run comparison)
+  MCS=0  users=4  RBGs=12  rus_per_user=3  rbs_per_ru=8  N_PRB=104  occupancy=92%
+  swap_period=10 ms  policy(count)=ggm:38000,none:40000,wrf:40000,wuf:38622  epsilon=2  swap_on=74%  mobility=static  speed=n/a  periods=153888
+  WARNING: multiple policies in this log (rotation run) — section [1] mixes policies; re-run with --by-policy (or a single-policy capture).
+
+## [1] CSI-currency / margin-floor (logged allocations, swap-enabled periods only)
+  (A/B run: OFF periods and phase boundaries excluded; swap_on=74%)
+  horizon 1 period(s) = 10 ms: swaps=44283  counterproductive=24.0%  predicted gain realised=29% (wasted=71%)
+  horizon 2 period(s) = 20 ms: swaps=28719  counterproductive=26.8%  predicted gain realised=22% (wasted=78%)
+
+## [2] Parsimonious margin-guard sweep (WRF replay; Gamma_min dB)
+  tau(dB)    swaps/pd  meanGamma       @1%  realizC(t+1)
+  baseline       0.65     -17.92    -22.62        -18.15
+  0.10           0.36     -17.95    -22.62        -18.18  (44% fewer, dMean -0.03 dB)
+  0.20           0.30     -17.97    -22.63        -18.19  (55% fewer, dMean -0.05 dB)
+  0.30           0.24     -17.99    -22.66        -18.20  (63% fewer, dMean -0.07 dB)
+  0.50           0.18     -18.06    -22.74        -18.26  (73% fewer, dMean -0.14 dB)
+  1.00           0.08     -18.26    -23.00        -18.42  (87% fewer, dMean -0.34 dB)
+
+## [3] Decision-cadence sweep (WRF replay; act every K-th period)
+  period(ms)   decisions/pd  swaps/pd  meanGamma       @1%
+  10                   1.00      0.65     -17.92    -22.62  (dMean +0.00 dB)
+  20                   0.50      0.37     -18.10    -23.16  (dMean -0.18 dB)
+  40                   0.25      0.20     -18.28    -23.67  (dMean -0.36 dB)
+  80                   0.12      0.10     -18.44    -24.08  (dMean -0.52 dB)
