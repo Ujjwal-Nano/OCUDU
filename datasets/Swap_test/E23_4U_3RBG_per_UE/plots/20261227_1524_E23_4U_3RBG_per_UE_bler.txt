@@ -1,0 +1,85 @@
+swap_bler — 20261227_1524_E23_4U_3RBG_per_UE
+note: Full 30 minutes capture, sounding at 10ms, adative mcs, random rotation of algo 777, rotation, bler at 10%, olla_cqi_inc_step: 0.02 
+
+## config (for cross-run comparison)
+  MCS=0  users=4  RBGs=12  rus_per_user=3  rbs_per_ru=8  N_PRB=104  occupancy=92%
+  swap_period=10 ms  policy(count)=ggm:42225,none:42000,wrf:40000,wuf:43529  epsilon=2  mobility=static  speed=n/a
+  filters: min_users=4  reconnect_guard=2.0s  drop_stale=50  tmin=None  tmax=None  csi_floor=1e-07
+
+## [0] TB accounting
+  2768797 TBs total | 2449521 first-tx | 319276 retx (excl) | 51925 DTX (excl) | 3913 transient (excl) | 459 unjoined
+
+## [1] per-user first-tx DL BLER
+  overall BLER = 8.81%  (2393224 first-tx TBs)
+  u0       BLER =   9.04%  (495988 TBs)
+  u1       BLER =   9.13%  (667913 TBs)
+  u2       BLER =   7.79%  (717497 TBs)
+  u3       BLER =   9.60%  (511826 TBs)
+
+## [1b] first-tx BLER per phase — OFF (fixed) vs WRF (swap)   [+delta = swap lifts it]
+  OVERALL    OFF   8.59% (628919)  |  WRF   8.89% (1764305)   delta  -0.30 pp
+  u0         OFF   8.70% (138738)  |  WRF   9.17% (357250)   delta  -0.47 pp
+  u1         OFF   8.92% (190566)  |  WRF   9.22% (477347)   delta  -0.30 pp
+  u2         OFF   7.65% (184229)  |  WRF   7.84% (533268)   delta  -0.20 pp
+  u3         OFF   9.41% (115386)  |  WRF   9.66% (396440)   delta  -0.24 pp
+
+## [4] CROSS-CHECK: per-user channel OFF vs WRF  (full-band CSI, policy-independent, by slot)
+  periods used:  OFF 41671   WRF 124502    [if a user's channel matches, its BLER gap is the policy]
+  mean=full-band avg gain (dB); wP10/P5/P1=weakest-RBG low tail (dB); KS=0 means identical channel
+  u0       OFF mean-21.74 wP10-28.08 wP5-30.33 wP1-32.11 | WRF mean-21.66 wP10-27.25 wP5-29.02 wP1-31.69 | Δmean-0.08 dB  KS 0.030
+  u1       OFF mean-23.81 wP10-31.71 wP5-32.43 wP1-33.38 | WRF mean-23.49 wP10-30.71 wP5-31.95 wP1-33.13 | Δmean-0.32 dB  KS 0.072
+  u2       OFF mean-18.03 wP10-30.82 wP5-31.73 wP1-32.93 | WRF mean-18.20 wP10-30.81 wP5-31.69 wP1-32.91 | Δmean+0.17 dB  KS 0.045
+  u3       OFF mean-14.64 wP10-23.46 wP5-24.87 wP1-27.01 | WRF mean-14.59 wP10-23.43 wP5-24.89 wP1-27.15 | Δmean-0.05 dB  KS 0.023
+
+## [5] allocated weakest-RBG — the swap's CHOICE vs the fixed partition, OFF vs WRF
+  OFF=fixed partition's worst allocated RBG; WRF=swap's worst allocated RBG (dB).
+  Δmean = OFF - WRF (negative = WRF allocates a better worst RBG, as the swap intends).
+  With the channel matched in [4], the per-user BLER change in [1b] is the policy effect:
+  a better WRF allocation here should coincide with lower WRF BLER for a cliff user.
+  u0       OFF mean-24.30 p10-26.99 p5-28.67 p1-30.92 | WRF mean-21.24 p10-23.17 p5-23.94 p1-25.42 | Δmean-3.06 dB  KS 0.658
+  u1       OFF mean-25.56 p10-30.78 p5-31.82 p1-32.93 | WRF mean-22.68 p10-25.39 p5-26.52 p1-28.11 | Δmean-2.88 dB  KS 0.418
+  u2       OFF mean-21.50 p10-28.87 p5-30.22 p1-31.95 | WRF mean-19.55 p10-24.15 p5-25.62 p1-28.81 | Δmean-1.96 dB  KS 0.243
+  u3       OFF mean-17.30 p10-21.64 p5-23.11 p1-25.61 | WRF mean-16.51 p10-20.61 p5-21.69 p1-23.77 | Δmean-0.80 dB  KS 0.103
+
+## [2] first-tx BLER vs weakest-RBG gain (pooled, bins >=30 TBs)
+   -34.5 dB : BLER  11.16%  (224 TBs)
+   -33.5 dB : BLER  10.48%  (2348 TBs)
+   -32.5 dB : BLER   8.80%  (10959 TBs)
+   -31.5 dB : BLER   9.41%  (16998 TBs)
+   -30.5 dB : BLER   8.43%  (18515 TBs)
+   -29.5 dB : BLER   8.91%  (22169 TBs)
+   -28.5 dB : BLER   8.43%  (29882 TBs)
+   -27.5 dB : BLER   8.76%  (44128 TBs)
+   -26.5 dB : BLER   8.89%  (63761 TBs)
+   -25.5 dB : BLER   8.93%  (100211 TBs)
+   -24.5 dB : BLER   9.07%  (155057 TBs)
+   -23.5 dB : BLER   9.27%  (210243 TBs)
+   -22.5 dB : BLER   9.54%  (281619 TBs)
+   -21.5 dB : BLER   9.31%  (334405 TBs)
+   -20.5 dB : BLER   8.21%  (270755 TBs)
+   -19.5 dB : BLER   7.94%  (154738 TBs)
+   -18.5 dB : BLER   8.24%  (118857 TBs)
+   -17.5 dB : BLER   8.53%  (116501 TBs)
+   -16.5 dB : BLER   8.42%  (117106 TBs)
+   -15.5 dB : BLER   9.07%  (97522 TBs)
+   -14.5 dB : BLER   9.13%  (80829 TBs)
+   -13.5 dB : BLER   8.90%  (63383 TBs)
+   -12.5 dB : BLER   8.16%  (35639 TBs)
+   -11.5 dB : BLER   6.91%  (16672 TBs)
+   -10.5 dB : BLER   5.29%  (9689 TBs)
+    -9.5 dB : BLER   7.16%  (5742 TBs)
+    -8.5 dB : BLER   6.85%  (4012 TBs)
+    -7.5 dB : BLER   6.95%  (2876 TBs)
+    -6.5 dB : BLER   7.72%  (2008 TBs)
+    -5.5 dB : BLER   6.35%  (1260 TBs)
+    -4.5 dB : BLER   5.82%  (1116 TBs)
+    -3.5 dB : BLER   4.54%  (881 TBs)
+    -2.5 dB : BLER   7.06%  (850 TBs)
+    -1.5 dB : BLER   4.70%  (660 TBs)
+    -0.5 dB : BLER   3.87%  (569 TBs)
+
+## [3] measured WEAKEST-USER first-tx BLER per phase (off vs swap)
+  ggm      weakest-user BLER =   9.08%  (151600 TBs)
+  off      weakest-user BLER =   8.82%  (181059 TBs)
+  wrf      weakest-user BLER =   9.39%  (149311 TBs)
+  wuf      weakest-user BLER =   9.09%  (155658 TBs)
